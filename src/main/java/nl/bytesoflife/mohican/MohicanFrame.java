@@ -32,6 +32,7 @@ public class MohicanFrame extends JFrame {
     private JComboBox<CameraDriver> driverSelector;
     private JLabel driverStatusLabel;
     private JLabel motorStatusLabel;
+    private JButton duetSettingsButton;
     private JLabel vacuumStatusLabel;
     /** Guards the selector's listener while we set it programmatically. */
     private volatile boolean suppressDriverEvents = false;
@@ -214,6 +215,18 @@ public class MohicanFrame extends JFrame {
         motorStatusLabel = new JLabel("looking for the machine\u2026", SwingConstants.CENTER);
         motorStatusLabel.setFont(motorStatusLabel.getFont().deriveFont(Font.PLAIN, 11f));
         panel.add(motorStatusLabel, BorderLayout.CENTER);
+        // Only shown while the machine is the Duet gantry: its homing end and speed range.
+        duetSettingsButton = new JButton("Settings");
+        duetSettingsButton.setFont(duetSettingsButton.getFont().deriveFont(Font.PLAIN, 10f));
+        duetSettingsButton.setMargin(new Insets(1, 4, 1, 4));
+        duetSettingsButton.setVisible(false);
+        duetSettingsButton.addActionListener((ActionEvent event) -> {
+            final nl.bytesoflife.duet.DuetController duet = mohican == null ? null : mohican.getDuet();
+            if (duet != null) {
+                DuetSettingsPanel.open(this, duet);
+            }
+        });
+        panel.add(duetSettingsButton, BorderLayout.EAST);
         // Only filled in on the machines where Mohican runs the vacuum pump itself.
         vacuumStatusLabel = new JLabel(" ", SwingConstants.CENTER);
         vacuumStatusLabel.setFont(vacuumStatusLabel.getFont().deriveFont(Font.PLAIN, 11f));
@@ -230,6 +243,14 @@ public class MohicanFrame extends JFrame {
             vacuumStatusLabel.setText(status);
             vacuumStatusLabel.setToolTipText(status);
             vacuumStatusLabel.setForeground(ok ? new Color(0x2e, 0x7d, 0x32) : new Color(0xc6, 0x28, 0x28));
+        });
+    }
+
+    public void setDuetSettingsAvailable(boolean available) {
+        SwingUtilities.invokeLater(() -> {
+            if (duetSettingsButton != null) {
+                duetSettingsButton.setVisible(available);
+            }
         });
     }
 

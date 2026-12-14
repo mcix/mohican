@@ -345,12 +345,12 @@ public class Configuration
     }
 
     /**
-     * Which motor driver to run: {@code auto} (default), {@code teknic} or
-     * {@code serial}.
+     * Which motor driver to run: {@code auto} (default), {@code teknic},
+     * {@code duet} or {@code serial}.
      * <p>
      * {@code auto} looks for a Teknic ClearPath-SC hub among the serial ports
-     * and uses the Teknic driver when one is there, the serial microPlacer
-     * driver otherwise. A configured {@code teknic.port} still forces the Teknic
+     * and uses the Teknic driver when one is there, then for a Duet (the PCB
+     * scanner's gantry), and probes the serial microPlacer boards otherwise. A configured {@code teknic.port} still forces the Teknic
      * driver, so existing hybrid-placer configs keep working unchanged.
      */
     public String getMotorDriver() {
@@ -359,6 +359,21 @@ public class Configuration
             return configured.trim().toLowerCase();
         }
         return getTeknicPort() != null ? "teknic" : "auto";
+    }
+
+    /** Regular expression that recognises the Duet (the PCB scanner's gantry) by its serial port name. */
+    public String getDuetMatch() {
+        return props.getProperty("duet.match", nl.bytesoflife.duet.DuetFinder.DEFAULT_MATCH);
+    }
+
+    /** The Duet's serial port when it should not be looked for by name, or null. */
+    public String getDuetPort() {
+        return props.getProperty("duet.port", null);
+    }
+
+    /** Drive a simulated Duet instead of a real one: no port is opened, nothing moves. */
+    public boolean getDuetSimulate() {
+        return Boolean.parseBoolean(props.getProperty("duet.simulate", "false"));
     }
 
     /** Regular expression that recognises the Teknic hub by its serial port name. */

@@ -3,6 +3,11 @@ package nl.bytesoflife.mohican;
 import lombok.Builder;
 import lombok.Data;
 import nl.bytesoflife.*;
+import nl.bytesoflife.duet.DuetController;
+import nl.bytesoflife.duet.DuetFinder;
+import nl.bytesoflife.duet.DuetSimulator;
+import nl.bytesoflife.duet.DuetTransport;
+import nl.bytesoflife.duet.SerialDuetTransport;
 import nl.bytesoflife.inspector.CanonDriverListener;
 import nl.bytesoflife.inspector.CanonDriverWrapperInterface;
 import nl.bytesoflife.inspector.CanonDriver;
@@ -62,7 +67,7 @@ public class Mohican implements ReduxEventListener, WebsocketProviderListener, I
 
     /** Guards connectMotors(): startup, the Reconnect button and the retry must not interleave. */
     private final Object motorLock = new Object();
-    /** "teknic", "serial" or "none" — what drives the head right now. */
+    /** "teknic", "duet", "serial" or "none" — what drives the head right now. */
     private volatile String motorDriver = "none";
     /** What the motor panel shows; also sent with GET_VERSION and pushed on change. */
     private volatile String motorStatus = "looking for the machine\u2026";
@@ -375,6 +380,7 @@ public class Mohican implements ReduxEventListener, WebsocketProviderListener, I
         if (hub != null) {
             reserved.add(hub.systemName);
         }
+        reserved.addAll(DuetFinder.names(DuetFinder.find(cfg.getDuetMatch(), cfg.getDuetPort())));
         vacuumPump = new VacuumPumpController(port.trim(), cfg.getVacuumRelayPort(), cfg.getVacuumRelayMatch(), reserved,
                 cfg.getVacuumTop(), cfg.getVacuumBottom(), cfg.getVacuumIntervalMs(), cfg.getVacuumMissedMax(),
                 this::onVacuum);
@@ -482,8 +488,9 @@ public class Mohican implements ReduxEventListener, WebsocketProviderListener, I
      * The legacy rule was "Teknic if {@code teknic.port} is set, serial otherwise",
      * and a Teknic failure (no DLL, no hub) left the motors dead until a restart.
      * Now, with {@code motor.driver=auto} (the default), the Teknic hub is looked
-     * for among the serial ports first; found, the Teknic driver is used, else the
-     * serial microPlacer driver. Whatever fails falls through to the next option,
+     * for among the serial ports first; found, the Teknic driver is used. Next a
+     * Duet (the PCB scanner's gantry) is looked for, and failing that the serial
+     * microPlacer driver probes the remaining ports. Whatever fails falls through to the next option,
      * and when nothing answers the search runs again after a growing delay, so a
      * machine switched on after Mohican is picked up without a Reconnect. The same
      * shape as the camera driver registry: lazy, guarded, retried, and reported in
@@ -541,10 +548,32 @@ public class Mohican implements ReduxEventListener, WebsocketProviderListener, I
                 }
             }
 
-            final ErosControllerImpl serial = new ErosControllerImpl(encoderListenerX, encoderListenerY);
-            if (hub != null) {
-                serial.setExcludedPorts(Collections.singleton(hub.systemName));
+            // The Duet's ports are found by name only (nothing is opened) and are
+            // kept away from the serial probe below, which writes to every port.
+            final java.util.List<com.fazecast.jSerialComm.SerialPort> duets =
+                    DuetFinder.find(cfg.getDuetMatch(), cfg.getDuetPort());
+            if ("auto".equals(mode) || "duet".equals(mode)) {
+                final String failure = connectDuet(cfg, duets);
+                if (failure == null) {
+                    return;
+                }
+                if ("duet".equals(mode)) {
+                    erosController = new NoMachineController(failure);
+                    setMotorStatus("none", failure, false);
+                    scheduleMotorRetry();
+                    return;
+                }
+                if (!duets.isEmpty()) {
+                    logger.warn("{}; trying the serial microPlacer driver", failure);
+                }
             }
+
+            final ErosControllerImpl serial = new ErosControllerImpl(encoderListenerX, encoderListenerY);
+            final Set<String> excluded = new HashSet<>(DuetFinder.names(duets));
+            if (hub != null) {
+                excluded.add(hub.systemName);
+            }
+            serial.setExcludedPorts(excluded);
             try {
                 serial.reInitialize();
             } catch (Throwable t) {
@@ -561,6 +590,65 @@ public class Mohican implements ReduxEventListener, WebsocketProviderListener, I
             // The boards identify themselves asynchronously; look again shortly.
             motorRetryTask = motorConnect.schedule(() -> settleSerial(serial), 4, TimeUnit.SECONDS);
         }
+    }
+
+    /**
+     * Bring up the Duet driver on the first candidate port that answers M115 as
+     * RepRapFirmware (the board shows two serial interfaces; one answers).
+     * Connecting only asks questions: the machine is not homed or moved.
+     *
+     * @return null when the Duet is now the machine, else why not
+     */
+    private String connectDuet(Configuration cfg, java.util.List<com.fazecast.jSerialComm.SerialPort> candidates) {
+        final java.util.List<Object[]> transports = new ArrayList<>();
+        if (cfg.getDuetSimulate()) {
+            transports.add(new Object[]{"simulator", null});
+        } else {
+            for (com.fazecast.jSerialComm.SerialPort port : candidates) {
+                transports.add(new Object[]{port.getSystemPortName(), port});
+            }
+        }
+        if (transports.isEmpty()) {
+            return "no Duet among the serial ports";
+        }
+        String failure = null;
+        for (Object[] candidate : transports) {
+            final String where = (String) candidate[0];
+            setMotorStatus("duet", "Duet " + where + ": connecting\u2026", false);
+            DuetTransport transport = null;
+            try {
+                transport = candidate[1] == null ? new DuetSimulator()
+                        : new SerialDuetTransport((com.fazecast.jSerialComm.SerialPort) candidate[1]);
+                final DuetController duet = new DuetController(transport, where, encoderListenerX, encoderListenerY);
+                duet.setOnLost(() -> {
+                    setMotorStatus("duet", "Duet " + where + ": lost, looking again\u2026", false);
+                    scheduleMotorRetry();
+                });
+                duet.setOnStatus(status -> {
+                    if (erosController == duet) {
+                        setMotorStatus("duet", status, true);
+                    }
+                });
+                duet.connect();
+                erosController = duet;
+                motorRetryDelay = 0;
+                setMotorStatus("duet", duet.getStatus(), true);
+                return null;
+            } catch (Throwable t) {
+                logger.warn("No Duet on {}: {}", where, t.toString());
+                failure = "Duet " + where + ": " + rootMessage(t);
+                if (transport != null) {
+                    transport.close();
+                }
+            }
+        }
+        return failure;
+    }
+
+    /** The Duet driver when that is the machine, for the settings panel; else null. */
+    public DuetController getDuet() {
+        final ErosController current = erosController;
+        return current instanceof DuetController ? (DuetController) current : null;
     }
 
     /** Four seconds after a serial probe: did both axes answer? */
@@ -665,6 +753,7 @@ public class Mohican implements ReduxEventListener, WebsocketProviderListener, I
         motorReady = ready;
         logger.info("Motors: {}", status);
         withUi(ui -> ui.setMotorStatus(status, ready));
+        withUi(ui -> ui.setDuetSettingsAvailable("duet".equals(driver) && ready));
         sendMessage("MOHICAN_MOTOR_STATUS", MotorStatus.builder().driver(driver).status(status).ready(ready).build());
     }
 
@@ -824,6 +913,9 @@ public class Mohican implements ReduxEventListener, WebsocketProviderListener, I
                      * spaces in between are mandatory
                      */
 
+                    // Before the call: the Duet homes synchronously and reports
+                    // "finished" before it returns.
+                    withUi(ui -> ui.setTitleLabel("Homing..."));
                     if (action.getValue() != null) {
                         Integer[] parsedString = Arrays.stream(String.valueOf(action.getValue()).split(" ", 3))
                                                        .map(Integer::parseInt)
@@ -835,7 +927,6 @@ public class Mohican implements ReduxEventListener, WebsocketProviderListener, I
                     } else {
                         erosController.home(null, 0, 0);
                     }
-                    withUi(ui -> ui.setTitleLabel("Homing..."));
                     break;
                 }
                 case "MESSAGE": {
