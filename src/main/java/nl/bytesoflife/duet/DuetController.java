@@ -343,6 +343,13 @@ public class DuetController implements ErosController {
 
     private final Object homeLock = new Object();
 
+    /**
+     * X and Y by name. A plain G28 also homes every other axis the firmware has,
+     * and it always has a Z: the gantry has none, so that ended in
+     * "Homing file homez.g not found" after X and Y had homed.
+     */
+    static final String HOME_COMMAND = "G28 X Y";
+
     private String runHoming() {
         homing = true;
         fireStatus();
@@ -351,7 +358,7 @@ public class DuetController implements ErosController {
         String problem = null;
         try {
             logger.info("Duet homing (X at the {} end, Y at the {} end)", settings.homeHighX ? "high" : "low", settings.homeHighY ? "high" : "low");
-            final String reply = link.command("G28", HOME_TIMEOUT_MS, HOME_SETTLE_MS);
+            final String reply = link.command(HOME_COMMAND, HOME_TIMEOUT_MS, HOME_SETTLE_MS);
             final String error = DuetLink.errorIn(reply);
             final long ms = (System.nanoTime() - t0) / 1_000_000;
             if (error != null) {

@@ -20,7 +20,7 @@ The web page is unchanged and talks to it as to the microPlacer boards:
 |---|---|
 | `GOTO`, `GOTO_PCB` (mm) | `G1 X… Y… F…`, clamped to the Duet's travel limits |
 | `SET_SPEED` (the slider, 10–800) | mapped linearly onto the minimum..maximum speed below, never above the Duet's `M203` |
-| `HOME` | `G28` (the Duet's homing files); current and directions sent with it are ignored |
+| `HOME` | `G28 X Y` (the Duet's `homex.g` and `homey.g`; never the Z axis the firmware has and the gantry lacks); current and directions sent with it are ignored |
 | `ZERO`, `SET_POSITION` | an offset in the driver; the Duet's coordinates and limits are not touched; cleared by Home |
 | `SET_CURRENT`, `SET_ACCELERATION`, `SET_MIN_MAX_POSITION`, `BRAKE`, `MESSAGE` | ignored (the Duet's configuration rules; releasing the motors would un-home it; no vacuum, lights or pump) |
 

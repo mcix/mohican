@@ -130,7 +130,7 @@ class DuetControllerTest {
         duet.goTo(countsX(10), countsY(10));
         assertTrue(moves().isEmpty());
         duet.home(400, 1, 0); // what the old page sends; current and directions are not used
-        assertEquals("G28", moves().get(0));
+        assertEquals("G28 X Y", moves().get(0)); // never the Z axis the firmware has and the gantry lacks
         assertEquals(1, ax.homings);
         assertEquals(1, ay.homings);
         assertEquals("Duet sim ● ready", duet.getStatus());
@@ -382,6 +382,16 @@ class DuetControllerTest {
         assertNull(duet.homeNow());
         assertEquals(1, ax.homings);
         assertTrue(duet.getStatus().endsWith("ready"));
+    }
+
+    @Test
+    void homingLeavesTheZAxisTheGantryLacksAlone() throws Exception {
+        connect();
+        assertNull(duet.homeNow());
+        assertTrue(duet.getStatus().endsWith("ready"));
+        // What a plain G28 does on this board: X and Y home, then it looks for homez.g.
+        final String everything = new DuetLink(sim).command("G28", 1000);
+        assertEquals("Homing file homez.g not found", DuetLink.errorIn(everything).replace("Error: ", ""));
     }
 
     @Test

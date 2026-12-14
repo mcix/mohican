@@ -284,7 +284,7 @@ public class DuetSimulator implements DuetTransport {
     }
 
     private String home(String line) {
-        final boolean all = !line.contains("X") && !line.contains("Y");
+        final boolean all = !line.matches(".*[XYZ].*");
         final StringBuilder out = new StringBuilder("{\"key\":\"\",\"flags\":\"\",\"result\":{\"boards\":[{\"name\":\"simulated\"}]}}");
         final String[] letters = {"X", "Y"};
         for (int axis = 0; axis < 2; axis++) {
@@ -303,6 +303,10 @@ public class DuetSimulator implements DuetTransport {
             moveNanos = 0;
             homed[axis] = true;
             out.append('\n').append(letters[axis]).append(" homed, touches used: 2");
+        }
+        // The firmware has a Z axis the gantry lacks: homing "everything" goes on to Z.
+        if ((all || line.substring(3).contains("Z")) && !files.containsKey("0:/sys/homez.g")) {
+            return out + "\nError: Homing file homez.g not found";
         }
         return out.toString();
     }
