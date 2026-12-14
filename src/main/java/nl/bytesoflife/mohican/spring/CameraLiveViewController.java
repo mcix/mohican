@@ -12,6 +12,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.io.IOException;
@@ -76,14 +77,16 @@ public class CameraLiveViewController {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build();
         }
 
-        try {
-            source.acquireLiveView();
-        } catch (Exception e) {
-            logger.warn("Could not start live view", e);
-            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build();
-        }
-
+        // The session is taken and given back by the one thread that streams, so
+        // it is released exactly once however the stream ends, and not taken at
+        // all when the stream never gets a thread.
         final StreamingResponseBody body = outputStream -> {
+            try {
+                source.acquireLiveView();
+            } catch (Exception e) {
+                logger.warn("Could not start live view", e);
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Could not start live view");
+            }
             int emptyFrames = 0;
             try {
                 while (!Thread.currentThread().isInterrupted()) {

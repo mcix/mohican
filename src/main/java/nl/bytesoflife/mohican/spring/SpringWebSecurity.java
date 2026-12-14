@@ -14,6 +14,9 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurerAdapter
 
 @Configuration
 public class SpringWebSecurity {
+    /** For the servlet container, zero or less means an async request never times out. */
+    static final long NO_TIMEOUT = 0;
+
     @Bean
     public WebMvcConfigurer corsConfigurer() {
         return new WebMvcConfigurerAdapter() {
@@ -37,8 +40,15 @@ public class SpringWebSecurity {
              * that was never pooled or capped.
              * <p>
              * Small on purpose: these are long-lived streams, not short requests,
-             * and the camera can only feed a handful of viewers anyway. The queue
-             * makes an excess of viewers wait rather than exhaust the machine.
+             * and the camera can only feed a handful of viewers anyway. No queue:
+             * a pool only grows past its core size when its queue is full, so a
+             * queue left the fifth viewer waiting for one of the first four to
+             * leave. A seventeenth viewer is refused.
+             * <p>
+             * No timeout: the live view stream is the only async request there is
+             * and it lasts as long as someone watches. Left unset, Tomcat's 30 s
+             * default cut every stream 30 s after it started. The stream ends by
+             * itself when the browser goes away or the camera stops giving frames.
              */
             @Override
             public void configureAsyncSupport(AsyncSupportConfigurer configurer) {
@@ -46,10 +56,11 @@ public class SpringWebSecurity {
                 executor.setThreadNamePrefix("mvc-async-");
                 executor.setCorePoolSize(4);
                 executor.setMaxPoolSize(16);
-                executor.setQueueCapacity(16);
+                executor.setQueueCapacity(0);
                 executor.setDaemon(true);
                 executor.initialize();
                 configurer.setTaskExecutor(executor);
+                configurer.setDefaultTimeout(NO_TIMEOUT);
             }
         };
     }

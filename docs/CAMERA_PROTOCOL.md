@@ -317,6 +317,10 @@ setInterval(() => { img.src = `${base}/api/camera/liveview.jpg?t=${Date.now()}`;
   a visible blip.
 - **`503` means the active driver has no live view** — i.e. `jni` is selected. Check
   `liveViewSupported` from `status` before offering the control.
+  The `.mjpg` stream also answers `503` when the camera would not start live view.
+- **The stream has no time limit.** It ends when the viewer disconnects, when the camera
+  gives no frame for ~60 s, or when Mohican stops; reconnect when it ends. At most 16
+  streams at once; one more is refused.
 - **Stop the stream when the tab is hidden.** Otherwise a backgrounded tab keeps decoding
   frames and holding the session. The reference component does this on `visibilitychange`.
 
