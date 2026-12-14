@@ -27,6 +27,7 @@ public class DuetSettingsPanel extends JPanel {
     private final JLabel message = new JLabel(" ");
     private final JButton apply = new JButton("Apply");
     private final JButton install = new JButton("Install machine files…");
+    private final JButton home = new JButton("Home");
 
     public DuetSettingsPanel(DuetController duet) {
         this.duet = duet;
@@ -44,6 +45,12 @@ public class DuetSettingsPanel extends JPanel {
 
         row(c, "Home X at the", homeX);
         row(c, "Home Y at the", homeY);
+        c.gridy++;
+        c.gridwidth = 1;
+        add(new JLabel("Home both axes now"), c);
+        c.gridx = 1;
+        add(home, c);
+        c.gridx = 0;
         c.gridy++;
         c.gridwidth = 2;
         add(note("Positions mean the same place whichever end is used. Homing at the high end relies on the "
@@ -78,6 +85,7 @@ public class DuetSettingsPanel extends JPanel {
 
         apply.addActionListener(e -> apply());
         install.addActionListener(e -> install());
+        home.addActionListener(e -> home());
         show(duet.getSettings());
     }
 
@@ -95,6 +103,10 @@ public class DuetSettingsPanel extends JPanel {
         final JLabel label = new JLabel("<html><div style='width:300px'>" + html + "</div></html>");
         label.setFont(label.getFont().deriveFont(Font.PLAIN, 11f));
         return label;
+    }
+
+    private static String escape(String text) {
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
     }
 
     private static String plain(double v) {
@@ -152,6 +164,22 @@ public class DuetSettingsPanel extends JPanel {
         }
     }
 
+    /** What the page's HOME does: the Duet's own homing files, at the ends stored on the Duet. */
+    private void home() {
+        final DuetSettings stored = duet.getSettings();
+        final DuetSettings shown = fromFields();
+        if (shown.homeHighX != stored.homeHighX || shown.homeHighY != stored.homeHighY) {
+            message.setText("The homing end shown is not stored yet: press Apply first.");
+            return;
+        }
+        run("Homing… the machine is moving.", () -> {
+            final String problem = duet.homeNow();
+            if (problem != null) {
+                throw new IllegalStateException(problem);
+            }
+        }, "Homed (X at the " + ENDS[stored.homeHighX ? 1 : 0] + ", Y at the " + ENDS[stored.homeHighY ? 1 : 0] + ").");
+    }
+
     private interface DuetAction {
         void run() throws Exception;
     }
@@ -159,18 +187,20 @@ public class DuetSettingsPanel extends JPanel {
     private void run(String busy, DuetAction action, String done) {
         apply.setEnabled(false);
         install.setEnabled(false);
+        home.setEnabled(false);
         message.setText(busy);
         final Thread worker = new Thread(() -> {
             String result = done;
             try {
                 action.run();
             } catch (Throwable t) {
-                result = "Failed: " + t.getMessage();
+                result = "<html><div style='width:300px'>Failed: " + escape(String.valueOf(t.getMessage())) + "</div></html>";
             }
             final String text = result;
             SwingUtilities.invokeLater(() -> {
                 apply.setEnabled(true);
                 install.setEnabled(true);
+                home.setEnabled(true);
                 show(duet.getSettings());
                 message.setText(text);
             });

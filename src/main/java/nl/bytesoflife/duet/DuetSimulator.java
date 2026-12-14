@@ -152,10 +152,38 @@ public class DuetSimulator implements DuetTransport {
     private static final Pattern ASSIGN = Pattern.compile("^set global\\.(\\w+) = (.+)$");
     private static final Pattern PARAM = Pattern.compile("([A-Z])(-?[0-9.]+)");
 
+    /** Make M38 answer a checksum that fits no file, as a card that kept something else would. */
+    public volatile boolean corruptChecksum;
+
+    /**
+     * A quoted string the way the firmware reads it: a doubled quote is one
+     * quote, and a single quote on its own lower-cases the next character and
+     * disappears.
+     */
+    static String unquote(String quoted) {
+        final StringBuilder out = new StringBuilder();
+        for (int i = 0; i < quoted.length(); i++) {
+            final char c = quoted.charAt(i);
+            final boolean more = i + 1 < quoted.length();
+            if (c == '"' && more && quoted.charAt(i + 1) == '"') {
+                out.append('"');
+                i++;
+            } else if (c == '\'' && more && quoted.charAt(i + 1) == '\'') {
+                out.append('\'');
+                i++;
+            } else if (c == '\'' && more) {
+                out.append(Character.toLowerCase(quoted.charAt(++i)));
+            } else if (c != '\'') {
+                out.append(c);
+            }
+        }
+        return out.toString();
+    }
+
     private String handle(String line) {
         Matcher m = WRITE.matcher(line);
         if (m.matches()) {
-            final String text = m.group(3).replace("\"\"", "\"");
+            final String text = unquote(m.group(3));
             if (">".equals(m.group(1))) {
                 files.put(m.group(2), new ArrayList<String>());
             }
@@ -198,6 +226,14 @@ public class DuetSimulator implements DuetTransport {
         switch (code) {
             case "M115":
                 return FIRMWARE;
+            case "M38": {
+                final Matcher file = Pattern.compile("\"([^\"]+)\"").matcher(line);
+                final List<String> lines = file.find() ? files.get(file.group(1)) : null;
+                if (lines == null) {
+                    return "Error: M38: Cannot open file";
+                }
+                return corruptChecksum ? "00000000" : String.format("%08x", DuetController.crc(lines, "\n"));
+            }
             case "G28":
                 return home(line);
             case "G0":

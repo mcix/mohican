@@ -348,4 +348,50 @@ class DuetControllerTest {
         assertTrue(lost.await(5, TimeUnit.SECONDS));
         assertFalse(duet.isReady());
     }
+
+    @Test
+    void quotesSurviveTheTripToTheCard() throws Exception {
+        connect();
+        duet.installFiles();
+        // What is on the card is what is in this Mohican, apostrophes and quotes included.
+        for (String name : new String[]{"config.g", "homex.g", "homey.g", "homeall.g"}) {
+            assertEquals(DuetController.resourceLines("/duet/sys/" + name), sim.files.get("0:/sys/" + name), name);
+        }
+        assertTrue(String.join("\n", sim.files.get("0:/sys/homex.g")).contains("Mohican's"));
+        assertEquals("say \"\"it''s\"\"", DuetController.quoted("say \"it's\""));
+        assertEquals("say \"it's\"", DuetSimulator.unquote(DuetController.quoted("say \"it's\"")));
+        // The firmware's own reading of a lone apostrophe, which the escaping avoids.
+        assertEquals("Mohicans", DuetSimulator.unquote("Mohican'S"));
+    }
+
+    @Test
+    void aFileThatDiffersOnTheCardFailsTheInstall() throws Exception {
+        connect();
+        sim.corruptChecksum = true;
+        final IOException e = assertThrows(IOException.class, () -> duet.installFiles());
+        assertTrue(e.getMessage().contains("differs"), e.getMessage());
+    }
+
+    @Test
+    void homeNowReportsTheResult() throws Exception {
+        connect();
+        sim.failHoming = true;
+        assertNotNull(duet.homeNow());
+        assertEquals(0, ax.homings);
+        sim.failHoming = false;
+        assertNull(duet.homeNow());
+        assertEquals(1, ax.homings);
+        assertTrue(duet.getStatus().endsWith("ready"));
+    }
+
+    @Test
+    void theDuetIsKnownByItsUsbId() {
+        assertTrue(DuetFinder.isDuetUsb(0x1D50, 0x60EE)); // RepRapFirmware 3.5
+        assertTrue(DuetFinder.isDuetUsb(0x1D50, 0x60EF)); // RepRapFirmware 3.7
+        assertFalse(DuetFinder.isDuetUsb(0x1D50, 0x6015));
+        assertFalse(DuetFinder.isDuetUsb(0x0403, 0x60EE));
+        assertFalse(DuetFinder.isDuetUsb(-1, -1));
+        assertTrue(DuetFinder.comparePortNames("COM3", "COM10") < 0);
+        assertTrue(DuetFinder.comparePortNames("COM3", "COM4") < 0);
+    }
 }

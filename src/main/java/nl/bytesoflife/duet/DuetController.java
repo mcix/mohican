@@ -23,6 +23,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.CRC32;
 
 /**
  * The PCB scanner's XY gantry: a Duet 3 running RepRapFirmware, spoken to in
@@ -323,10 +326,29 @@ public class DuetController implements ErosController {
      */
     @Override
     public void home(Integer current, Integer directionX, Integer directionY) {
+        homeNow();
+    }
+
+    /**
+     * Home both axes, as HOME from the page does.
+     *
+     * @return null when both axes are homed, otherwise what the Duet said went wrong
+     * @throws IllegalStateException when the Duet did not answer
+     */
+    public String homeNow() {
+        synchronized (homeLock) {
+            return runHoming();
+        }
+    }
+
+    private final Object homeLock = new Object();
+
+    private String runHoming() {
         homing = true;
         fireStatus();
         final long t0 = System.nanoTime();
         boolean ok = false;
+        String problem = null;
         try {
             logger.info("Duet homing (X at the {} end, Y at the {} end)", settings.homeHighX ? "high" : "low", settings.homeHighY ? "high" : "low");
             final String reply = link.command("G28", HOME_TIMEOUT_MS, HOME_SETTLE_MS);
@@ -334,6 +356,7 @@ public class DuetController implements ErosController {
             final long ms = (System.nanoTime() - t0) / 1_000_000;
             if (error != null) {
                 lastProblem = "homing: " + error;
+                problem = error;
                 logger.warn("Duet homing failed after {} ms: {}", ms, error);
             } else {
                 ok = true;
@@ -354,6 +377,10 @@ public class DuetController implements ErosController {
             }
             fireStatus();
         }
+        if (problem == null && !(homedX && homedY)) {
+            problem = "the Duet reports the axes as not homed";
+        }
+        return problem;
     }
 
     @Override
@@ -584,14 +611,65 @@ public class DuetController implements ErosController {
         settings = s;
     }
 
-    /** A file is written line by line: {@code echo >"file" "first"}, {@code echo >>"file" "next"}. */
+    /**
+     * A file is written line by line: {@code echo >"file" "first"}, {@code echo >>"file" "next"},
+     * then checked against the checksum the Duet computes of what is on the card.
+     */
     private void writeFile(String path, List<String> lines) throws IOException {
         logger.info("Duet: writing {} ({} lines)", path, lines.size());
         boolean first = true;
         for (String line : lines) {
-            checked("echo " + (first ? ">" : ">>") + "\"" + path + "\" \"" + line.replace("\"", "\"\"") + "\"", SHORT_TIMEOUT_MS);
+            checked("echo " + (first ? ">" : ">>") + "\"" + path + "\" \"" + quoted(line) + "\"", SHORT_TIMEOUT_MS);
             first = false;
         }
+        verifyFile(path, lines);
+    }
+
+    /**
+     * The inside of a quoted string for the Duet. A double quote is doubled, and
+     * so is a single quote: on its own it is an escape that lower-cases the next
+     * letter and disappears ("Mohican's" arrived as "Mohicans").
+     */
+    static String quoted(String text) {
+        return text.replace("\"", "\"\"").replace("'", "''");
+    }
+
+    private static final Pattern CRC = Pattern.compile("(?<![0-9a-fA-F])[0-9a-fA-F]{8}(?![0-9a-fA-F])");
+
+    /**
+     * {@code M38 "file"} answers the CRC32 of the file on the card (RepRapFirmware
+     * 3.7). A different checksum fails the write; a reply without one (older
+     * firmware) only leaves the file unchecked.
+     */
+    private void verifyFile(String path, List<String> lines) throws IOException {
+        final String reply;
+        try {
+            reply = link.command("M38 \"" + path + "\"", SHORT_TIMEOUT_MS);
+        } catch (DuetLink.TimeoutException e) {
+            logger.warn("Duet: {} written but not checked: no answer to M38", path);
+            return;
+        }
+        final String error = DuetLink.errorIn(reply);
+        final Matcher m = CRC.matcher(error != null ? "" : reply);
+        if (!m.find()) {
+            logger.warn("Duet: {} written but not checked: M38 answered '{}'", path, reply.trim());
+            return;
+        }
+        final long onCard = Long.parseLong(m.group(), 16);
+        // The Duet ends each echoed line itself; accept either line ending.
+        if (onCard != crc(lines, "\n") && onCard != crc(lines, "\r\n")) {
+            throw new IOException(path + " on the Duet differs from what was written (checksum " + m.group()
+                    + ", expected " + String.format("%08x", crc(lines, "\n")) + ")");
+        }
+        logger.info("Duet: {} verified (crc {})", path, m.group().toLowerCase());
+    }
+
+    static long crc(List<String> lines, String ending) {
+        final CRC32 crc = new CRC32();
+        for (String line : lines) {
+            crc.update((line + ending).getBytes(StandardCharsets.UTF_8));
+        }
+        return crc.getValue();
     }
 
     static List<String> resourceLines(String resource) throws IOException {

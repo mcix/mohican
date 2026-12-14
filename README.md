@@ -12,7 +12,7 @@ The operator pages at https://deltaproto.com and https://mohican.deltaproto.com 
 
 ## The Duet gantry (PCB scanner)
 
-A third machine: an XY gantry on a Duet 3 (RepRapFirmware), spoken to in G-code over USB serial. It is found by the name of its serial port ("Duet", `duet.match`) after the Teknic hub and before the microPlacer probe, and confirmed with `M115`; `motor.driver=duet` looks for nothing else, `duet.port` names the port. Connecting only asks questions: Mohican never homes or moves the gantry by itself, and refuses moves until the operator has pressed Home.
+A third machine: an XY gantry on a Duet 3 (RepRapFirmware), spoken to in G-code over USB serial. It is found by its USB id (vendor 1D50, product 60E0–60EF) or by the name of its serial port ("Duet", `duet.match`; Windows names it "USB Serial Device", so there the id tells) after the Teknic hub and before the microPlacer probe, and confirmed with `M115`; `motor.driver=duet` looks for nothing else, `duet.port` names the port. Connecting only asks questions: Mohican never homes or moves the gantry by itself, and refuses moves until the operator has pressed Home.
 
 The web page is unchanged and talks to it as to the microPlacer boards:
 
@@ -24,9 +24,9 @@ The web page is unchanged and talks to it as to the microPlacer boards:
 | `ZERO`, `SET_POSITION` | an offset in the driver; the Duet's coordinates and limits are not touched; cleared by Home |
 | `SET_CURRENT`, `SET_ACCELERATION`, `SET_MIN_MAX_POSITION`, `BRAKE`, `MESSAGE` | ignored (the Duet's configuration rules; releasing the motors would un-home it; no vacuum, lights or pump) |
 
-**Settings** (the *Settings* button in the *Motors* panel, shown while the Duet is the machine): the end each axis homes at, and the minimum and maximum speed in mm/s. They are stored on the Duet (`0:/sys/mohican.g`, loaded by `config.g` as globals), so they belong to the machine. Positions mean the same place whichever end is used for homing; the high end relies on the travel configured in `M208`. After changing a homing end the machine must be homed again before it moves.
+**Settings** (the *Settings* button in the *Motors* panel, shown while the Duet is the machine): the end each axis homes at, and the minimum and maximum speed in mm/s. They are stored on the Duet (`0:/sys/mohican.g`, loaded by `config.g` as globals), so they belong to the machine. Positions mean the same place whichever end is used for homing; the high end relies on the travel configured in `M208`. After changing a homing end the machine must be homed again before it moves. The dialog's *Home* button homes both axes, as the page's `HOME` does, and shows the result.
 
-**Machine files**: `src/main/resources/duet/sys/` holds the Duet's `config.g` and homing files and is their source of truth. *Install machine files…* in the settings dialog writes them to the SD card over USB, replacing what is there; choosing the homing end needs them. Raise `DuetController.FILES_VERSION` when they change.
+**Machine files**: `src/main/resources/duet/sys/` holds the Duet's `config.g` and homing files and is their source of truth. *Install machine files…* in the settings dialog writes them to the SD card over USB, replacing what is there, and checks each against the checksum the Duet reports (`M38`); choosing the homing end needs them. Raise `DuetController.FILES_VERSION` when they change.
 
 `duet.simulate=true` runs a simulated Duet (`DuetSimulator`) instead: no port is opened and nothing moves. The tests use the same simulator.
 

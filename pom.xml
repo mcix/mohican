@@ -72,7 +72,9 @@
         <dependency>
             <groupId>com.fazecast</groupId>
             <artifactId>jSerialComm</artifactId>
-            <version>2.9.3</version>
+            <!-- 2.11 keeps its extracted native library writable; 2.9.3 marked it read-only,
+                 which Java 25 on Windows can no longer replace (no serial ports at all). -->
+            <version>2.11.4</version>
         </dependency>
 
         <!-- Pure-Java EDSDK bindings (JNA) — our fork of Blackdread/canon-sdk-java,

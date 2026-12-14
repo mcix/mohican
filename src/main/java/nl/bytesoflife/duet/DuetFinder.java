@@ -13,16 +13,23 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * Finds the Duet among the serial ports, by the name its USB port carries
- * ("Duet"; {@code duet.match} in configuration.properties). Enumeration only:
- * nothing is opened here. The board shows two serial interfaces under the same
- * name, so every match is a candidate and the driver asks each for {@code M115}.
+ * Finds the Duet among the serial ports: by its USB id (vendor 1D50, product
+ * 60E0-60EF: 60EE on RepRapFirmware 3.5, 60EF on 3.7), or by the name its port
+ * carries ("Duet"; {@code duet.match} in configuration.properties). Windows
+ * calls the port "Board CDC / USB Serial Device", so there only the id tells.
+ * Enumeration only: nothing is opened here. The board shows two serial
+ * interfaces, so every match is a candidate and the driver asks each for
+ * {@code M115}, lowest port first.
  */
 public final class DuetFinder {
 
     private static final Logger logger = LoggerFactory.getLogger(DuetFinder.class);
 
     public static final String DEFAULT_MATCH = "(?i)\\bduet\\b";
+
+    static final int USB_VENDOR = 0x1D50;
+    static final int USB_PRODUCT = 0x60E0;
+    static final int USB_PRODUCT_MASK = 0xFFF0;
 
     private DuetFinder() {
     }
@@ -46,12 +53,38 @@ public final class DuetFinder {
             final String name = port.getPortDescription() + " / " + port.getDescriptivePortName();
             final boolean isForced = wanted != null
                     && (wanted.equalsIgnoreCase(port.getSystemPortName()) || wanted.equalsIgnoreCase(port.getSystemPortPath()));
-            if (isForced || (wanted == null && pattern.matcher(name).find())) {
+            if (isForced || (wanted == null && (isDuetUsb(vendor(port), product(port)) || pattern.matcher(name).find()))) {
                 found.add(port);
             }
         }
-        found.sort(Comparator.comparing(SerialPort::getSystemPortName));
+        found.sort(Comparator.comparing(SerialPort::getSystemPortName, DuetFinder::comparePortNames));
         return found;
+    }
+
+    /** The USB id of a Duet running RepRapFirmware. */
+    static boolean isDuetUsb(int vendor, int product) {
+        return vendor == USB_VENDOR && (product & USB_PRODUCT_MASK) == USB_PRODUCT;
+    }
+
+    /** COM3 before COM10: shorter names first, then by name. */
+    static int comparePortNames(String a, String b) {
+        return a.length() != b.length() ? Integer.compare(a.length(), b.length()) : a.compareTo(b);
+    }
+
+    private static int vendor(SerialPort port) {
+        try {
+            return port.getVendorID();
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private static int product(SerialPort port) {
+        try {
+            return port.getProductID();
+        } catch (Throwable t) {
+            return -1;
+        }
     }
 
     /** Every spelling of these ports' names, lower case, for the probes that must leave them alone. */
