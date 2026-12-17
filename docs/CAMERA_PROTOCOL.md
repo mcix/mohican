@@ -281,8 +281,13 @@ Positions are EDSDK's unsigned 32-bit `FocusPosition`, sent as plain JSON number
   `LIVE_VIEW_REQUIRED`. `position` is returned only when the edges are registered.
 - EDSDK has no "lens finished" signal, so after every move mohican polls `FocusPosition`
   every 100 ms until it reads the same value three times in a row (an unmoved lens only
-  after 1 s), up to 10 s. Each entry of `moves[]` has `from`, `position`, `settleMs` and
-  `timedOut` so the timing can be checked.
+  after 1 s), up to 10 s (15 s for an edge drive). On an R8 the position reads
+  `EDS_ERR_PROPERTIES_UNAVAILABLE` (0x50) before registration and while the lens drives to
+  an edge; such a reading means "not yet" and never counts towards the three. If it never
+  becomes readable, the wait is the full timeout, logged as a fixed wait, and the op
+  carries on. Each change in what the poll reads is logged (`Lens drive to far edge +500 ms:
+  …`). Each entry of `moves[]` has `from`, `position`, `settleMs`, `timedOut` and `readable`
+  (`position` is null when it never was).
 - `lensIs`: `raw` 0 = Normal, 1 = IS Force OFF.
 
 Camera refusals come back as `EDSDK_<n>` with the EDSDK name and hex code in

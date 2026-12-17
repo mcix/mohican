@@ -1019,10 +1019,14 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
     };
 
     /**
-     * Used when the position cannot be read (before the edges are registered it
-     * may not be), so an edge drive cannot be watched: just wait this long.
+     * {@code EDS_ERR_PROPERTIES_UNAVAILABLE} (0x50). Measured on an R8: reading
+     * FocusPosition before the edges are registered, and while the lens drives to
+     * an edge, answers this. It means "not readable right now", not a failure.
      */
-    private static final long EDGE_DRIVE_BLIND_WAIT_MS = 4000;
+    private static final int ERR_PROPERTIES_UNAVAILABLE = 0x50;
+
+    /** How long to wait for the position to become readable right after a registration. */
+    private static final long READABLE_AFTER_REGISTER_MS = 2000;
 
     /** True once focusInit has registered both edges since the camera last connected. */
     private volatile boolean focusInitialised = false;
@@ -1173,15 +1177,15 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
 
         moves.add(driveToEdge(EDGE_NEAR));
         writeUInt32(PROP_REGISTER_FOCUS_EDGE, EDGE_NEAR, "register near edge");
-        final long near = readFocusPosition();
+        final long near = readFocusPositionPatiently("after registering the near edge");
         logger.info("Near focus edge registered at {}", near);
 
         moves.add(driveToEdge(EDGE_FAR));
         writeUInt32(PROP_REGISTER_FOCUS_EDGE, EDGE_FAR, "register far edge");
-        final long far = readFocusPosition();
+        final long far = readFocusPositionPatiently("after registering the far edge");
         logger.info("Far focus edge registered at {}", far);
 
-        final long position = readFocusPosition();
+        final long position = readFocusPositionPatiently("at the end of focusInit");
         focusNear = near;
         focusFar = far;
         focusInitialised = true;
@@ -1245,7 +1249,7 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                     "Live view must be running to drive the lens (kEdsCameraCommand_DriveLensEvf)");
         }
         final boolean watch = focusInitialised;
-        final Long start = watch ? readFocusPosition() : null;
+        final Long start = watch ? tryReadFocusPosition() : null;
         final int code = submit(() -> CanonFactory.edsdkLibrary().EdsSendCommand(
                 cameraRef, CMD_DRIVE_LENS_EVF, step.getEdsValue()));
         failIfError(code, "DriveLensEvf " + step.getId());
@@ -1254,10 +1258,11 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         result.put("step", step.getId());
         result.put("initialised", watch);
         if (watch) {
-            final FocusMotion.Still still = FocusMotion.waitUntilStill(this::readFocusPosition, start, Thread::sleep);
+            final FocusMotion.Still still = watchLens("step " + step.getId(), start, FocusMotion.TIMEOUT_MS);
             result.put("position", still.position);
             result.put("settleMs", still.elapsedMs);
             result.put("timedOut", still.timedOut);
+            result.put("readable", still.everReadable);
         }
         return result;
     }
@@ -1292,48 +1297,31 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
     }
 
     /**
-     * Drive to an edge and wait for the lens to stop. If the position cannot be
-     * read (before registration it may not be), wait a fixed time instead.
+     * Drive to an edge and wait for the lens to stop. The position is often not
+     * readable before or during the drive (0x50); that is waited through, and if it
+     * never becomes readable the wait is a fixed {@link FocusMotion#EDGE_TIMEOUT_MS}.
      */
     private Map<String, Object> driveToEdge(final int edge) throws Exception {
         final String name = edge == EDGE_NEAR ? "near edge" : "far edge";
-        Long start;
-        try {
-            start = readFocusPosition();
-        } catch (CameraOpException e) {
-            start = null;
-        }
+        final Long start = tryReadFocusPosition();
         writeUInt32(PROP_DRIVE_FOCUS_TO_EDGE, edge, "drive to " + name);
+        final FocusMotion.Still still = watchLens("drive to " + name, start, FocusMotion.EDGE_TIMEOUT_MS);
 
         final Map<String, Object> move = new LinkedHashMap<>();
         move.put("move", name);
-        if (start == null) {
-            logger.info("Focus position unreadable before the drive to the {}; waiting {} ms",
-                    name, EDGE_DRIVE_BLIND_WAIT_MS);
-            Thread.sleep(EDGE_DRIVE_BLIND_WAIT_MS);
-            move.put("settleMs", EDGE_DRIVE_BLIND_WAIT_MS);
-            move.put("timedOut", false);
-            move.put("watched", false);
-            return move;
-        }
-        final FocusMotion.Still still = FocusMotion.waitUntilStill(this::readFocusPosition, start, Thread::sleep);
-        logger.info("Drive to {}: {} -> {} in {} ms{}", name, start, still.position, still.elapsedMs,
-                still.timedOut ? " (timed out)" : "");
         move.put("from", start);
         move.put("position", still.position);
         move.put("settleMs", still.elapsedMs);
         move.put("timedOut", still.timedOut);
-        move.put("watched", true);
+        move.put("readable", still.everReadable);
         return move;
     }
 
     /** Write a focus position and wait for the lens to stop. */
     private Map<String, Object> moveTo(final long target) throws Exception {
-        final long start = readFocusPosition();
+        final Long start = tryReadFocusPosition();
         writeUInt32(PROP_FOCUS_POSITION, target, "set FocusPosition " + target);
-        final FocusMotion.Still still = FocusMotion.waitUntilStill(this::readFocusPosition, start, Thread::sleep);
-        logger.info("Focus move to {}: {} -> {} in {} ms{}", target, start, still.position, still.elapsedMs,
-                still.timedOut ? " (timed out)" : "");
+        final FocusMotion.Still still = watchLens("move to " + target, start, FocusMotion.TIMEOUT_MS);
         final Map<String, Object> move = new LinkedHashMap<>();
         move.put("move", "position");
         move.put("target", target);
@@ -1341,11 +1329,72 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         move.put("position", still.position);
         move.put("settleMs", still.elapsedMs);
         move.put("timedOut", still.timedOut);
+        move.put("readable", still.everReadable);
         return move;
+    }
+
+    /**
+     * Wait for the lens to stop after a move, logging each change in what the
+     * poll reads (position, or unavailable) with the time since the command.
+     */
+    private FocusMotion.Still watchLens(final String what, final Long start, final long timeoutMs)
+            throws Exception {
+        final FocusMotion.Still still = FocusMotion.waitUntilStill(this::tryReadFocusPosition, start,
+                Thread::sleep, timeoutMs, (elapsedMs, position) -> logger.info("Lens {} +{} ms: {}", what,
+                        elapsedMs, position == null ? "position unavailable (0x50)" : position));
+        if (!still.everReadable) {
+            logger.warn("Lens {}: position never became readable within {} ms; treated as a fixed wait of {} ms",
+                    what, timeoutMs, still.elapsedMs);
+        } else if (still.timedOut) {
+            logger.warn("Lens {}: still not settled after {} ms; last position {}", what, timeoutMs,
+                    still.position);
+        } else {
+            logger.info("Lens {}: {} -> {} settled in {} ms", what, start, still.position, still.elapsedMs);
+        }
+        return still;
     }
 
     private long readFocusPosition() throws Exception {
         return readUInt32(PROP_FOCUS_POSITION, "read FocusPosition");
+    }
+
+    /**
+     * The focus position, or {@code null} while EDSDK answers 0x50 (not readable
+     * now). Any other error fails as usual.
+     */
+    private Long tryReadFocusPosition() throws Exception {
+        final int[] code = new int[1];
+        final long value = submit(() -> {
+            final IntByReference out = new IntByReference();
+            code[0] = CanonFactory.edsdkLibrary().EdsGetPropertyData(
+                    cameraRef, PROP_FOCUS_POSITION, 0, 4, out.getPointer());
+            return Integer.toUnsignedLong(out.getValue());
+        });
+        if (code[0] == ERR_PROPERTIES_UNAVAILABLE) {
+            return null;
+        }
+        failIfError(code[0], "read FocusPosition");
+        return value;
+    }
+
+    /** Read the position, giving it up to {@link #READABLE_AFTER_REGISTER_MS} to become readable. */
+    private long readFocusPositionPatiently(final String when) throws Exception {
+        long waited = 0;
+        while (true) {
+            final Long position = tryReadFocusPosition();
+            if (position != null) {
+                if (waited > 0) {
+                    logger.info("FocusPosition readable {} after {} ms", when, waited);
+                }
+                return position;
+            }
+            if (waited >= READABLE_AFTER_REGISTER_MS) {
+                // Fails with the 0x50 code and its name, which is what the caller should see.
+                return readFocusPosition();
+            }
+            Thread.sleep(FocusMotion.POLL_MS);
+            waited += FocusMotion.POLL_MS;
+        }
     }
 
     /** Read a UInt32 property on the EDSDK thread, as an unsigned long. */

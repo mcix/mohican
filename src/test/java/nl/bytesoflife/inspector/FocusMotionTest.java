@@ -2,27 +2,32 @@ package nl.bytesoflife.inspector;
 
 import org.junit.jupiter.api.Test;
 
-import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Deque;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class FocusMotionTest {
 
-    /** Returns the given readings in turn, then repeats the last. */
+    /** Returns the given readings in turn (null = unreadable), then repeats the last. */
     private static FocusMotion.PositionReader readings(final Long... values) {
-        final Deque<Long> queue = new ArrayDeque<>(Arrays.asList(values));
-        return () -> queue.size() > 1 ? queue.poll() : queue.peek();
+        final List<Long> list = Arrays.asList(values);
+        final int[] next = {0};
+        return () -> list.get(Math.min(next[0]++, list.size() - 1));
     }
 
     private static final FocusMotion.Sleeper NO_SLEEP = ms -> { };
 
+    private static FocusMotion.Still wait(final FocusMotion.PositionReader reader, final Long start)
+            throws Exception {
+        return FocusMotion.waitUntilStill(reader, start, NO_SLEEP, FocusMotion.TIMEOUT_MS, FocusMotion.NO_LISTENER);
+    }
+
     @Test
     void stopsAfterThreeEqualReadingsOnceMoved() throws Exception {
-        final FocusMotion.Still still = FocusMotion.waitUntilStill(
-                readings(100L, 200L, 300L, 400L, 400L, 400L, 999L), 100L, NO_SLEEP);
-        assertEquals(400L, still.position);
+        final FocusMotion.Still still = wait(readings(100L, 200L, 300L, 400L, 400L, 400L, 999L), 100L);
+        assertEquals(Long.valueOf(400L), still.position);
         assertFalse(still.timedOut);
         assertEquals(500, still.elapsedMs); // 6 readings, 5 polls of 100 ms
     }
@@ -30,32 +35,74 @@ class FocusMotionTest {
     @Test
     void unmovedLensWaitsBeforeBelievingItStopped() throws Exception {
         // The lens has not started yet for a few readings, then moves.
-        final FocusMotion.Still still = FocusMotion.waitUntilStill(
-                readings(100L, 100L, 100L, 100L, 150L, 200L, 200L, 200L), 100L, NO_SLEEP);
-        assertEquals(200L, still.position);
+        final FocusMotion.Still still = wait(readings(100L, 100L, 100L, 100L, 150L, 200L, 200L, 200L), 100L);
+        assertEquals(Long.valueOf(200L), still.position);
         assertFalse(still.timedOut);
     }
 
     @Test
     void lensAlreadyAtTargetEndsAfterTheMinimumWait() throws Exception {
-        final FocusMotion.Still still = FocusMotion.waitUntilStill(readings(100L), 100L, NO_SLEEP);
-        assertEquals(100L, still.position);
+        final FocusMotion.Still still = wait(readings(100L), 100L);
+        assertEquals(Long.valueOf(100L), still.position);
         assertFalse(still.timedOut);
         assertEquals(FocusMotion.MIN_WAIT_IF_UNMOVED_MS, still.elapsedMs);
     }
 
     @Test
     void unknownStartNeedsOnlyThreeEqualReadings() throws Exception {
-        final FocusMotion.Still still = FocusMotion.waitUntilStill(readings(7L), null, NO_SLEEP);
+        final FocusMotion.Still still = wait(readings(7L), null);
         assertEquals(200, still.elapsedMs);
     }
 
     @Test
     void timesOutOnALensThatKeepsMoving() throws Exception {
         final long[] counter = {0};
-        final FocusMotion.Still still = FocusMotion.waitUntilStill(() -> counter[0]++, 0L, NO_SLEEP);
+        final FocusMotion.Still still = wait(() -> counter[0]++, 0L);
         assertTrue(still.timedOut);
+        assertTrue(still.everReadable);
         assertEquals(FocusMotion.TIMEOUT_MS, still.elapsedMs);
+    }
+
+    /**
+     * What the R8 did on the drive to the far edge: the position read 0 before the
+     * drive, then EDS_ERR_PROPERTIES_UNAVAILABLE while the lens moved, then the far
+     * value once it stopped.
+     */
+    @Test
+    void unreadablePositionDuringTheDriveIsWaitedThrough() throws Exception {
+        final List<Long> changes = new ArrayList<>();
+        final List<Long> times = new ArrayList<>();
+        final FocusMotion.Still still = FocusMotion.waitUntilStill(
+                readings(null, null, null, null, null, 900L, 950L, 1000L, 1000L, 1000L, 7L),
+                0L, NO_SLEEP, FocusMotion.EDGE_TIMEOUT_MS, (ms, position) -> {
+                    times.add(ms);
+                    changes.add(position);
+                });
+        assertEquals(Long.valueOf(1000L), still.position);
+        assertFalse(still.timedOut);
+        assertTrue(still.everReadable);
+        assertEquals(900, still.elapsedMs);
+        // Logged once per change, not once per poll.
+        assertEquals(Arrays.asList(null, 900L, 950L, 1000L), changes);
+        assertEquals(Arrays.asList(0L, 500L, 600L, 700L), times);
+    }
+
+    @Test
+    void unreadableReadingsBreakARunOfEqualOnes() throws Exception {
+        final FocusMotion.Still still = wait(
+                readings(500L, 500L, null, 500L, 500L, null, 500L, 500L, 500L), null);
+        assertEquals(Long.valueOf(500L), still.position);
+        assertEquals(800, still.elapsedMs, "only three readable readings in a row count");
+    }
+
+    @Test
+    void neverReadableFallsBackToAFixedWaitOfTheTimeout() throws Exception {
+        final FocusMotion.Still still = FocusMotion.waitUntilStill(readings((Long) null), null, NO_SLEEP,
+                FocusMotion.EDGE_TIMEOUT_MS, FocusMotion.NO_LISTENER);
+        assertNull(still.position);
+        assertFalse(still.everReadable);
+        assertTrue(still.timedOut);
+        assertEquals(15_000, still.elapsedMs);
     }
 
     @Test
