@@ -980,9 +980,9 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                 value -> camera.getProperty().setImageQualityAsync(EdsImageQuality.ofValue(value)));
     }
 
-    // --- lens: focus position memory and IS -------------------------------
+    // --- lens: focus position memory ---------------------------------------
     //
-    // EDSDK 13.20.10, "Focus Position Memory" (6.27) and "Lens IS Settings" (6.29).
+    // EDSDK 13.20.10, "Focus Position Memory" (6.27).
     // The fork of canon-sdk-java carries some of these IDs, but they are used here
     // by number so the code reads against the manual and does not depend on it.
 
@@ -992,30 +992,21 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
     private static final int PROP_DRIVE_FOCUS_TO_EDGE = 0x0100046d;
     /** Read/write, UInt32: the focus position. */
     private static final int PROP_FOCUS_POSITION = 0x0100046e;
-    /** Read/write, UInt32: 0 = Normal, 1 = IS Force OFF. */
-    private static final int PROP_LENS_IS_SETTING = 0x010004c0;
 
     /** Pseudo-property that switches the properties above on, written before EdsOpenSession. */
     private static final int PROP_ENABLE = 0x01000000;
 
-    /** {@code kEdsCameraCommand_DriveLensEvf}. */
-    private static final int CMD_DRIVE_LENS_EVF = 0x00000103;
-
     private static final int EDGE_NEAR = 1;
     private static final int EDGE_FAR = 2;
 
-    private static final int LENS_IS_NORMAL = 0;
-    private static final int LENS_IS_FORCE_OFF = 1;
-
     /**
      * Property id and the magic {@code inParam} that enables it, from the manual.
-     * Order as listed there; IS last.
+     * Order as listed there.
      */
     private static final int[][] LENS_PROPERTY_ENABLES = {
             {PROP_REGISTER_FOCUS_EDGE, 0x5B960B1C},
             {PROP_DRIVE_FOCUS_TO_EDGE, 0x5AB16AAC},
             {PROP_FOCUS_POSITION, 0x5F745B48},
-            {PROP_LENS_IS_SETTING, 0x2532744B},
     };
 
     /**
@@ -1135,7 +1126,7 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
     }
 
     /**
-     * Write the enables for the focus position and IS properties. Each is logged
+     * Write the enables for the focus position properties. Each is logged
      * with its EDSDK result so the first run on a body shows which it accepts; a
      * rejected one is not fatal.
      */
@@ -1162,8 +1153,6 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                 return "DriveFocusToEdge";
             case PROP_FOCUS_POSITION:
                 return "FocusPosition";
-            case PROP_LENS_IS_SETTING:
-                return "LensIsSetting";
             default:
                 return "0x" + Integer.toHexString(propertyId);
         }
@@ -1238,55 +1227,6 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         result.put("approach", approach.name().toLowerCase());
         result.put("initialised", focusInitialised);
         result.put("moves", moves);
-        return result;
-    }
-
-    @Override
-    public Map<String, Object> driveFocus(final DriveStep step) throws Exception {
-        requireSessionForLens();
-        if (!liveViewRunning) {
-            throw new CameraOpException("LIVE_VIEW_REQUIRED",
-                    "Live view must be running to drive the lens (kEdsCameraCommand_DriveLensEvf)");
-        }
-        final boolean watch = focusInitialised;
-        final Long start = watch ? tryReadFocusPosition() : null;
-        final int code = submit(() -> CanonFactory.edsdkLibrary().EdsSendCommand(
-                cameraRef, CMD_DRIVE_LENS_EVF, step.getEdsValue()));
-        failIfError(code, "DriveLensEvf " + step.getId());
-
-        final Map<String, Object> result = new LinkedHashMap<>();
-        result.put("step", step.getId());
-        result.put("initialised", watch);
-        if (watch) {
-            final FocusMotion.Still still = watchLens("step " + step.getId(), start, FocusMotion.TIMEOUT_MS);
-            result.put("position", still.position);
-            result.put("settleMs", still.elapsedMs);
-            result.put("timedOut", still.timedOut);
-            result.put("readable", still.everReadable);
-        }
-        return result;
-    }
-
-    @Override
-    public Map<String, Object> getLensIs() throws Exception {
-        requireSessionForLens();
-        return lensIsResult(readUInt32(PROP_LENS_IS_SETTING, "read LensIsSetting"));
-    }
-
-    @Override
-    public Map<String, Object> setLensIs(final boolean off) throws Exception {
-        requireSessionForLens();
-        writeUInt32(PROP_LENS_IS_SETTING, off ? LENS_IS_FORCE_OFF : LENS_IS_NORMAL,
-                "write LensIsSetting " + (off ? "IS Force OFF" : "Normal"));
-        final long readBack = readUInt32(PROP_LENS_IS_SETTING, "read LensIsSetting");
-        logger.info("Lens IS set to {} (reads back {})", off ? "Force OFF" : "Normal", readBack);
-        return lensIsResult(readBack);
-    }
-
-    private static Map<String, Object> lensIsResult(final long raw) {
-        final Map<String, Object> result = new LinkedHashMap<>();
-        result.put("off", raw == LENS_IS_FORCE_OFF);
-        result.put("raw", raw);
         return result;
     }
 

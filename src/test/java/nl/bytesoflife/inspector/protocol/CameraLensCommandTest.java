@@ -111,36 +111,6 @@ class CameraLensCommandTest {
     }
 
     @Test
-    void driveFocusNeedsLiveViewAndStepsTheLens() throws Exception {
-        run("focusInit");
-        run("setFocusPosition", "position", 2_000_000_000L, "approach", "none");
-
-        assertEquals("LIVE_VIEW_REQUIRED", run("driveFocus", "step", "far3").getErrorCode());
-
-        driver.acquireLiveView();
-        try {
-            final Map<String, Object> far = data(run("driveFocus", "step", "far3"));
-            assertTrue((Long) far.get("position") > 2_000_000_000L);
-            final Map<String, Object> near = data(run("driveFocus", "step", "near1"));
-            assertTrue((Long) near.get("position") < (Long) far.get("position"));
-            assertEquals("BAD_REQUEST", run("driveFocus", "step", "far9").getErrorCode());
-        } finally {
-            driver.releaseLiveView();
-        }
-    }
-
-    @Test
-    void lensIsRoundTrips() {
-        assertEquals(false, data(run("getLensIs")).get("off"));
-        final Map<String, Object> off = data(run("setLensIs", "off", true));
-        assertEquals(true, off.get("off"));
-        assertEquals(1L, off.get("raw"));
-        assertEquals(true, data(run("getLensIs")).get("off"));
-        assertEquals(false, data(run("setLensIs", "off", "false")).get("off"));
-        assertEquals("BAD_REQUEST", run("setLensIs").getErrorCode());
-    }
-
-    @Test
     void statusReportsLensControl() {
         assertEquals(true, data(run("status")).get("lensControlSupported"));
     }
@@ -148,12 +118,12 @@ class CameraLensCommandTest {
     @Test
     void jniDriverAnswersUnsupported() {
         registry.activate(CameraDriver.JNI); // fails to start here, but becomes active
-        for (String op : new String[]{"focusInit", "getFocusPosition", "getLensIs"}) {
+        for (String op : new String[]{"focusInit", "getFocusPosition"}) {
             final CameraResult result = run(op);
             assertFalse(result.isOk());
             assertEquals("UNSUPPORTED", result.getErrorCode(), op);
         }
-        assertEquals("UNSUPPORTED", run("setLensIs", "off", true).getErrorCode());
+        assertEquals("UNSUPPORTED", run("setFocusPosition", "position", 5).getErrorCode());
         assertEquals(false, data(run("status")).get("lensControlSupported"));
     }
 }

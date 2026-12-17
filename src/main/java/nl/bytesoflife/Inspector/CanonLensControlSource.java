@@ -3,13 +3,13 @@ package nl.bytesoflife.inspector;
 import java.util.Map;
 
 /**
- * A camera driver that can drive the lens focus to a recorded position, step it,
- * and switch the lens image stabiliser.
+ * A camera driver that can record the lens focus position as a number and drive
+ * the lens back to it (EDSDK "Focus Position Memory").
  * <p>
  * Separate from {@link CanonDriverWrapperInterface} for the same reason as
  * {@link CanonAutoFocusSource}: the legacy JNI driver cannot do any of this, so
- * folding it in would force stubs onto it. The v2 lens ops answer UNSUPPORTED for
- * a driver without this interface.
+ * folding it in would force stubs onto it. The v2 focus position ops answer
+ * UNSUPPORTED for a driver without this interface.
  * <p>
  * Focus positions are EDSDK's {@code kEdsPropID_FocusPosition}, an unsigned 32-bit
  * value, carried here as a {@code long} in {@code 0..0xFFFFFFFF} so it never turns
@@ -48,55 +48,6 @@ public interface CanonLensControlSource {
         }
     }
 
-    /** One live view lens step: {@code kEdsEvfDriveLens_*}. */
-    enum DriveStep {
-        NEAR1("near1", 0x0001),
-        NEAR2("near2", 0x0002),
-        NEAR3("near3", 0x0003),
-        FAR1("far1", 0x8001),
-        FAR2("far2", 0x8002),
-        FAR3("far3", 0x8003);
-
-        private final String id;
-        private final int edsValue;
-
-        DriveStep(final String id, final int edsValue) {
-            this.id = id;
-            this.edsValue = edsValue;
-        }
-
-        public String getId() {
-            return id;
-        }
-
-        /** The {@code kEdsEvfDriveLens_*} parameter for {@code kEdsCameraCommand_DriveLensEvf}. */
-        public int getEdsValue() {
-            return edsValue;
-        }
-
-        /** 1..3, the size of the step. */
-        public int getSize() {
-            return edsValue & 0x0F;
-        }
-
-        public boolean isFar() {
-            return (edsValue & 0x8000) != 0;
-        }
-
-        public static DriveStep fromId(final String id) {
-            if (id == null) {
-                return null;
-            }
-            final String wanted = id.trim().toLowerCase();
-            for (DriveStep step : values()) {
-                if (step.id.equals(wanted)) {
-                    return step;
-                }
-            }
-            return null;
-        }
-    }
-
     /**
      * Register both lens edges: drive to the near edge and register it, then drive
      * to the far edge and register it.
@@ -119,17 +70,4 @@ public interface CanonLensControlSource {
      * @return {@code position} read back after the lens stopped
      */
     Map<String, Object> setFocusPosition(long position, Approach approach, double overshoot) throws Exception;
-
-    /**
-     * One live view lens step. Live view must be running.
-     *
-     * @return {@code position} if focus memory is initialised
-     */
-    Map<String, Object> driveFocus(DriveStep step) throws Exception;
-
-    /** @return {@code off} and the raw {@code kEdsPropID_LensIsSetting} value */
-    Map<String, Object> getLensIs() throws Exception;
-
-    /** @return {@code off} and the raw value, read back after the write */
-    Map<String, Object> setLensIs(boolean off) throws Exception;
 }

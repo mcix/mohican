@@ -251,7 +251,7 @@ public class CameraCommandService {
                         ((CanonAutoFocusSource) driver).focusAt(x, y));
             }
 
-            // --- lens: focus position memory and IS ---
+            // --- lens: focus position memory ---
             case "focusInit":
                 return CameraResult.ok(id, op, activeDriverId(), lens().focusInit());
 
@@ -271,22 +271,6 @@ public class CameraCommandService {
                 return CameraResult.ok(id, op, activeDriverId(),
                         lens().setFocusPosition(position, approach, overshoot));
             }
-
-            case "driveFocus": {
-                final String stepArg = c.requireString("step");
-                final CanonLensControlSource.DriveStep step = CanonLensControlSource.DriveStep.fromId(stepArg);
-                if (step == null) {
-                    throw new IllegalArgumentException("'step' must be near1, near2, near3, far1, far2 or far3, got: "
-                            + stepArg);
-                }
-                return CameraResult.ok(id, op, activeDriverId(), lens().driveFocus(step));
-            }
-
-            case "getLensIs":
-                return CameraResult.ok(id, op, activeDriverId(), lens().getLensIs());
-
-            case "setLensIs":
-                return CameraResult.ok(id, op, activeDriverId(), lens().setLensIs(requireBoolean(c, "off")));
 
             // --- live view ---
             case "liveViewStatus":
@@ -354,7 +338,7 @@ public class CameraCommandService {
      */
     private CanonLensControlSource lens() {
         if (!(driver instanceof CanonLensControlSource)) {
-            throw new UnsupportedOperationException("The active driver cannot drive the lens focus or switch lens IS");
+            throw new UnsupportedOperationException("The active driver cannot record or set the focus position");
         }
         return (CanonLensControlSource) driver;
     }
@@ -425,24 +409,6 @@ public class CameraCommandService {
             throw new IllegalArgumentException("'" + name + "' must be 0 or more, got: " + raw);
         }
         return value;
-    }
-
-    private static boolean requireBoolean(final CameraCommand c, final String name) {
-        final Object raw = c.getArgs().get(name);
-        if (raw instanceof Boolean) {
-            return (Boolean) raw;
-        }
-        if (raw != null) {
-            final String text = String.valueOf(raw).trim().toLowerCase();
-            if (text.equals("true")) {
-                return true;
-            }
-            if (text.equals("false")) {
-                return false;
-            }
-        }
-        throw new IllegalArgumentException("'" + c.getOp() + "' requires boolean argument '" + name
-                + "', got: " + raw);
     }
 
     /** A 0..1 fraction argument, rejected loudly rather than silently clamped. */

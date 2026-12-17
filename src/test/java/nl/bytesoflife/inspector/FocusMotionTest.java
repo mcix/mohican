@@ -134,15 +134,4 @@ class FocusMotionTest {
         assertNotNull(via);
         assertTrue(via > 3_000_000_000L && via < far);
     }
-
-    @Test
-    void driveStepValuesMatchEdsdk() {
-        assertEquals(0x0001, CanonLensControlSource.DriveStep.fromId("near1").getEdsValue());
-        assertEquals(0x0003, CanonLensControlSource.DriveStep.fromId("NEAR3").getEdsValue());
-        assertEquals(0x8001, CanonLensControlSource.DriveStep.fromId("far1").getEdsValue());
-        assertEquals(0x8003, CanonLensControlSource.DriveStep.fromId("far3").getEdsValue());
-        assertTrue(CanonLensControlSource.DriveStep.FAR2.isFar());
-        assertEquals(2, CanonLensControlSource.DriveStep.FAR2.getSize());
-        assertNull(CanonLensControlSource.DriveStep.fromId("far4"));
-    }
 }

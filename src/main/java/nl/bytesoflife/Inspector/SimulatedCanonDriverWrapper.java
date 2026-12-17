@@ -392,7 +392,6 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
 
     private long simFocusPosition = MAX_FOCUS_POSITION / 2;
     private boolean simFocusInitialised = false;
-    private boolean simLensIsOff = false;
 
     @Override
     public synchronized java.util.Map<String, Object> focusInit() {
@@ -446,47 +445,6 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         result.put("approach", approach.name().toLowerCase());
         result.put("initialised", simFocusInitialised);
         result.put("moves", moves);
-        return result;
-    }
-
-    @Override
-    public synchronized java.util.Map<String, Object> driveFocus(final DriveStep step) {
-        requireSimSession();
-        if (liveViewConsumers.get() <= 0) {
-            throw new CameraOpException("LIVE_VIEW_REQUIRED",
-                    "Live view must be running to drive the lens (kEdsCameraCommand_DriveLensEvf)");
-        }
-        // Step sizes 1/2000, 1/200 and 1/20 of the travel: small, medium, large.
-        final long[] divisors = {2000, 200, 20};
-        final long delta = MAX_FOCUS_POSITION / divisors[step.getSize() - 1];
-        simFocusPosition = FocusMotion.clamp(simFocusPosition + (step.isFar() ? delta : -delta));
-        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
-        result.put("step", step.getId());
-        result.put("initialised", simFocusInitialised);
-        if (simFocusInitialised) {
-            result.put("position", simFocusPosition);
-        }
-        return result;
-    }
-
-    @Override
-    public synchronized java.util.Map<String, Object> getLensIs() {
-        requireSimSession();
-        return simLensIsResult();
-    }
-
-    @Override
-    public synchronized java.util.Map<String, Object> setLensIs(final boolean off) {
-        requireSimSession();
-        simLensIsOff = off;
-        logger.info("Simulated lens IS set to {}", off ? "Force OFF" : "Normal");
-        return simLensIsResult();
-    }
-
-    private java.util.Map<String, Object> simLensIsResult() {
-        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
-        result.put("off", simLensIsOff);
-        result.put("raw", simLensIsOff ? 1L : 0L);
         return result;
     }
 

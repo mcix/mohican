@@ -116,7 +116,6 @@ On failure `ok` is `false`, `data` is null, and `errorCode` is one of:
 | `IMAGE_UNAVAILABLE` | the file could not be read off the card |
 | `EDSDK_<n>` | the camera returned EDSDK error `<n>` |
 | `NO_SESSION` | no camera session could be opened (lens ops) |
-| `LIVE_VIEW_REQUIRED` | `driveFocus` without live view running |
 | `CAMERA_ERROR` | anything else; see `errorMessage` |
 
 A non-zero EDSDK code is reported as a **failed** result, not a successful one carrying
@@ -248,20 +247,18 @@ do this; `jni` cannot.
 > The simulator deliberately reports failure near the frame edges (outside
 > 0.1–0.9) so the UI's failed-focus state is reachable without a camera.
 
-#### Focus position and lens IS
+#### Focus position
 
-Record a focus setting as a number, return to it, step the focus, and switch the lens
-stabiliser off. EDSDK 13.20.10 "Focus Position Memory" and "Lens IS Settings"; Canon
-confirms them on the R8 (and R6 III, R7, R10, R50 / R100) with RF lenses.
+Record a focus setting as a number and return to it. EDSDK 13.20.10 "Focus Position
+Memory"; Canon confirms it on the R8 (and R6 III, R7, R10, R50) with RF lenses. Tested on
+an R8 with the RF 100mm F2.8 L MACRO IS USM: near 0, far 4294967295, moves settle in
+about 200 ms, and a recorded number restores focus after a new `focusInit`.
 
 | op | args | data |
 |---|---|---|
 | `focusInit` | — | `{near, far, position, moves[]}` |
 | `getFocusPosition` | — | `{position, initialised, near, far}` |
 | `setFocusPosition` | `position`, `approach?` (`far` \| `near` \| `none`, default `far`), `overshoot?` (default `0.05`) | `{position, target, approach, initialised, moves[]}` |
-| `driveFocus` | `step`: `near1`..`near3` \| `far1`..`far3` | `{step, initialised, position?}` |
-| `getLensIs` | — | `{off, raw}` |
-| `setLensIs` | `off`: boolean | `{off, raw}` read back |
 
 Positions are EDSDK's unsigned 32-bit `FocusPosition`, sent as plain JSON numbers
 `0..4294967295` (never negative).
@@ -276,9 +273,6 @@ Positions are EDSDK's unsigned 32-bit `FocusPosition`, sent as plain JSON number
   far side, then back to the target; if that point would be past the edge, or the edges
   are not registered, or `overshoot >= 1`, it drives to the far edge itself. `"near"` is the
   mirror image, `"none"` goes straight there. `position` is read back once the lens stopped.
-- **`driveFocus`** sends `kEdsCameraCommand_DriveLensEvf` (`near1..3` = 1..3, `far1..3` =
-  0x8001..0x8003; 3 is the biggest step). Live view must be running, otherwise
-  `LIVE_VIEW_REQUIRED`. `position` is returned only when the edges are registered.
 - EDSDK has no "lens finished" signal, so after every move mohican polls `FocusPosition`
   every 100 ms until it reads the same value three times in a row (an unmoved lens only
   after 1 s), up to 10 s (15 s for an edge drive). On an R8 the position reads
@@ -288,14 +282,12 @@ Positions are EDSDK's unsigned 32-bit `FocusPosition`, sent as plain JSON number
   carries on. Each change in what the poll reads is logged (`Lens drive to far edge +500 ms:
   …`). Each entry of `moves[]` has `from`, `position`, `settleMs`, `timedOut` and `readable`
   (`position` is null when it never was).
-- `lensIs`: `raw` 0 = Normal, 1 = IS Force OFF.
 
 Camera refusals come back as `EDSDK_<n>` with the EDSDK name and hex code in
 `errorMessage`; with no session open, `NO_SESSION`. `jni` answers `UNSUPPORTED`; the
-simulator has a fake lens (near 0, far 4294967295, steps of 1/2000, 1/200, 1/20 of the
-travel). `status` reports `lensControlSupported`.
+simulator has a fake lens (near 0, far 4294967295). `status` reports `lensControlSupported`.
 
-The `sdk` driver enables these properties each time it opens a session, by writing
+The `sdk` driver enables the focus position properties each time it opens a session, by writing
 property `0x01000000` with Canon's magic numbers before `EdsOpenSession`. Each enable is
 logged (`Enabled lens property …` or `Enabling lens property … failed: <EDSDK code>`), so
 the log shows whether the body accepted them. If fetching the camera ahead of the session

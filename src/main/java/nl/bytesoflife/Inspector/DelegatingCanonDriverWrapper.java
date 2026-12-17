@@ -290,7 +290,7 @@ public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface
         final CanonDriverWrapperInterface driver = target();
         if (!(driver instanceof CanonLensControlSource)) {
             throw new UnsupportedOperationException("Camera driver " + registry.getActive().getId()
-                    + " cannot drive the lens focus or switch lens IS; use the sdk driver");
+                    + " cannot record or set the focus position; use the sdk driver");
         }
         return (CanonLensControlSource) driver;
     }
@@ -309,21 +309,6 @@ public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface
     public java.util.Map<String, Object> setFocusPosition(final long position, final Approach approach,
                                                           final double overshoot) throws Exception {
         return lensTarget().setFocusPosition(position, approach, overshoot);
-    }
-
-    @Override
-    public java.util.Map<String, Object> driveFocus(final DriveStep step) throws Exception {
-        return lensTarget().driveFocus(step);
-    }
-
-    @Override
-    public java.util.Map<String, Object> getLensIs() throws Exception {
-        return lensTarget().getLensIs();
-    }
-
-    @Override
-    public java.util.Map<String, Object> setLensIs(final boolean off) throws Exception {
-        return lensTarget().setLensIs(off);
     }
 
     @Override
