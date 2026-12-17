@@ -21,7 +21,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
-public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource {
+public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource,
+        CanonLensControlSource {
 
     private static final Logger logger = LoggerFactory.getLogger(SimulatedCanonDriverWrapper.class);
 
@@ -379,6 +380,129 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         result.put("x", nx);
         result.put("y", ny);
         return result;
+    }
+
+    // --- simulated lens -------------------------------------------------
+    // A lens whose focus position is a number in 0..0xFFFFFFFF, near edge at 0
+    // and far edge at the top, so the lens ops can be exercised end-to-end with
+    // no camera. Moves are instant; the real driver waits for the lens to stop.
+
+    private static final long SIM_NEAR = 0L;
+    private static final long SIM_FAR = MAX_FOCUS_POSITION;
+
+    private long simFocusPosition = MAX_FOCUS_POSITION / 2;
+    private boolean simFocusInitialised = false;
+    private boolean simLensIsOff = false;
+
+    @Override
+    public synchronized java.util.Map<String, Object> focusInit() {
+        requireSimSession();
+        final java.util.List<java.util.Map<String, Object>> moves = new java.util.ArrayList<>();
+        moves.add(simMove("near edge", SIM_NEAR));
+        moves.add(simMove("far edge", SIM_FAR));
+        simFocusInitialised = true;
+        logger.info("Simulated focus edges registered: near {} far {}", SIM_NEAR, SIM_FAR);
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("near", SIM_NEAR);
+        result.put("far", SIM_FAR);
+        result.put("position", simFocusPosition);
+        result.put("moves", moves);
+        return result;
+    }
+
+    @Override
+    public synchronized java.util.Map<String, Object> getFocusPosition() {
+        requireSimSession();
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("position", simFocusPosition);
+        result.put("initialised", simFocusInitialised);
+        result.put("near", simFocusInitialised ? SIM_NEAR : null);
+        result.put("far", simFocusInitialised ? SIM_FAR : null);
+        return result;
+    }
+
+    @Override
+    public synchronized java.util.Map<String, Object> setFocusPosition(final long position, final Approach approach,
+                                                                       final double overshoot) {
+        requireSimSession();
+        if (position < 0 || position > MAX_FOCUS_POSITION) {
+            throw new IllegalArgumentException("position must be 0.." + MAX_FOCUS_POSITION + ", got " + position);
+        }
+        final java.util.List<java.util.Map<String, Object>> moves = new java.util.ArrayList<>();
+        if (approach != Approach.NONE) {
+            final boolean fromFar = approach == Approach.FAR;
+            final Long via = FocusMotion.approachPoint(position, fromFar,
+                    simFocusInitialised ? SIM_NEAR : null, simFocusInitialised ? SIM_FAR : null, overshoot);
+            if (via == null) {
+                moves.add(simMove(fromFar ? "far edge" : "near edge", fromFar ? SIM_FAR : SIM_NEAR));
+            } else {
+                moves.add(simMove("position", via));
+            }
+        }
+        moves.add(simMove("position", position));
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("position", simFocusPosition);
+        result.put("target", position);
+        result.put("approach", approach.name().toLowerCase());
+        result.put("initialised", simFocusInitialised);
+        result.put("moves", moves);
+        return result;
+    }
+
+    @Override
+    public synchronized java.util.Map<String, Object> driveFocus(final DriveStep step) {
+        requireSimSession();
+        if (liveViewConsumers.get() <= 0) {
+            throw new CameraOpException("LIVE_VIEW_REQUIRED",
+                    "Live view must be running to drive the lens (kEdsCameraCommand_DriveLensEvf)");
+        }
+        // Step sizes 1/2000, 1/200 and 1/20 of the travel: small, medium, large.
+        final long[] divisors = {2000, 200, 20};
+        final long delta = MAX_FOCUS_POSITION / divisors[step.getSize() - 1];
+        simFocusPosition = FocusMotion.clamp(simFocusPosition + (step.isFar() ? delta : -delta));
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("step", step.getId());
+        result.put("initialised", simFocusInitialised);
+        if (simFocusInitialised) {
+            result.put("position", simFocusPosition);
+        }
+        return result;
+    }
+
+    @Override
+    public synchronized java.util.Map<String, Object> getLensIs() {
+        requireSimSession();
+        return simLensIsResult();
+    }
+
+    @Override
+    public synchronized java.util.Map<String, Object> setLensIs(final boolean off) {
+        requireSimSession();
+        simLensIsOff = off;
+        logger.info("Simulated lens IS set to {}", off ? "Force OFF" : "Normal");
+        return simLensIsResult();
+    }
+
+    private java.util.Map<String, Object> simLensIsResult() {
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("off", simLensIsOff);
+        result.put("raw", simLensIsOff ? 1L : 0L);
+        return result;
+    }
+
+    private java.util.Map<String, Object> simMove(final String name, final long to) {
+        final java.util.Map<String, Object> move = new java.util.LinkedHashMap<>();
+        move.put("move", name);
+        move.put("from", simFocusPosition);
+        simFocusPosition = to;
+        move.put("position", to);
+        return move;
+    }
+
+    private void requireSimSession() {
+        if (!isReady()) {
+            throw new CameraOpException("NO_SESSION", "No camera session open");
+        }
     }
 
     @Override

@@ -5,6 +5,9 @@ import nl.bytesoflife.inspector.CameraDriverRegistry;
 import nl.bytesoflife.inspector.CanonDriver;
 import nl.bytesoflife.inspector.CanonDriverWrapperInterface;
 import nl.bytesoflife.inspector.CanonAutoFocusSource;
+import nl.bytesoflife.inspector.CameraOpException;
+import nl.bytesoflife.inspector.CanonLensControlSource;
+import nl.bytesoflife.inspector.FocusMotion;
 import nl.bytesoflife.inspector.DelegatingCanonDriverWrapper;
 import nl.bytesoflife.inspector.CanonLiveViewSource;
 import org.slf4j.Logger;
@@ -110,6 +113,9 @@ public class CameraCommandService {
             } catch (UnsupportedOperationException e) {
                 result = CameraResult.error(command.getId(), command.getOp(), activeDriverId(),
                         "UNSUPPORTED", e.getMessage());
+            } catch (CameraOpException e) {
+                result = CameraResult.error(command.getId(), command.getOp(), activeDriverId(),
+                        e.getCode(), e.getMessage());
             } catch (Throwable t) {
                 logger.error("CAMERA_COMMAND {} failed", command, t);
                 result = CameraResult.error(command.getId(), command.getOp(), activeDriverId(),
@@ -245,6 +251,43 @@ public class CameraCommandService {
                         ((CanonAutoFocusSource) driver).focusAt(x, y));
             }
 
+            // --- lens: focus position memory and IS ---
+            case "focusInit":
+                return CameraResult.ok(id, op, activeDriverId(), lens().focusInit());
+
+            case "getFocusPosition":
+                return CameraResult.ok(id, op, activeDriverId(), lens().getFocusPosition());
+
+            case "setFocusPosition": {
+                final long position = requireUnsignedInt32(c, "position");
+                final String approachArg = c.getString("approach");
+                final CanonLensControlSource.Approach approach = approachArg == null
+                        ? CanonLensControlSource.Approach.FAR
+                        : CanonLensControlSource.Approach.fromId(approachArg);
+                if (approach == null) {
+                    throw new IllegalArgumentException("'approach' must be far, near or none, got: " + approachArg);
+                }
+                final double overshoot = optionalNonNegative(c, "overshoot", FocusMotion.DEFAULT_OVERSHOOT);
+                return CameraResult.ok(id, op, activeDriverId(),
+                        lens().setFocusPosition(position, approach, overshoot));
+            }
+
+            case "driveFocus": {
+                final String stepArg = c.requireString("step");
+                final CanonLensControlSource.DriveStep step = CanonLensControlSource.DriveStep.fromId(stepArg);
+                if (step == null) {
+                    throw new IllegalArgumentException("'step' must be near1, near2, near3, far1, far2 or far3, got: "
+                            + stepArg);
+                }
+                return CameraResult.ok(id, op, activeDriverId(), lens().driveFocus(step));
+            }
+
+            case "getLensIs":
+                return CameraResult.ok(id, op, activeDriverId(), lens().getLensIs());
+
+            case "setLensIs":
+                return CameraResult.ok(id, op, activeDriverId(), lens().setLensIs(requireBoolean(c, "off")));
+
             // --- live view ---
             case "liveViewStatus":
                 return CameraResult.ok(id, op, activeDriverId(), liveViewStatus());
@@ -304,6 +347,104 @@ public class CameraCommandService {
         return out;
     }
 
+    /**
+     * The lens ops' driver. The injected bean is the delegating wrapper, which
+     * implements the interface itself and answers UNSUPPORTED for a driver that
+     * does not (jni).
+     */
+    private CanonLensControlSource lens() {
+        if (!(driver instanceof CanonLensControlSource)) {
+            throw new UnsupportedOperationException("The active driver cannot drive the lens focus or switch lens IS");
+        }
+        return (CanonLensControlSource) driver;
+    }
+
+    /**
+     * An unsigned 32-bit argument (a focus position). JSON numbers above
+     * {@code Integer.MAX_VALUE} arrive as Long or Double, so go through Number and
+     * reject fractions and anything out of range rather than truncating.
+     */
+    static long requireUnsignedInt32(final CameraCommand c, final String name) {
+        final Object raw = c.getArgs().get(name);
+        if (raw == null) {
+            throw new IllegalArgumentException("'" + c.getOp() + "' requires numeric argument '" + name + "'");
+        }
+        final long value;
+        if (raw instanceof Integer || raw instanceof Long || raw instanceof Short || raw instanceof Byte) {
+            value = ((Number) raw).longValue();
+        } else if (raw instanceof java.math.BigInteger) {
+            final java.math.BigInteger big = (java.math.BigInteger) raw;
+            if (big.bitLength() > 33) {
+                throw new IllegalArgumentException("'" + name + "' must be 0.."
+                        + CanonLensControlSource.MAX_FOCUS_POSITION + ", got: " + raw);
+            }
+            value = big.longValue();
+        } else {
+            final double d;
+            if (raw instanceof Number) {
+                d = ((Number) raw).doubleValue();
+            } else {
+                try {
+                    d = Double.parseDouble(String.valueOf(raw).trim());
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException("'" + name + "' must be a number, got: " + raw);
+                }
+            }
+            if (Double.isNaN(d) || d != Math.rint(d)) {
+                throw new IllegalArgumentException("'" + name + "' must be a whole number, got: " + raw);
+            }
+            if (d < 0 || d > CanonLensControlSource.MAX_FOCUS_POSITION) {
+                throw new IllegalArgumentException("'" + name + "' must be 0.."
+                        + CanonLensControlSource.MAX_FOCUS_POSITION + ", got: " + raw);
+            }
+            value = (long) d;
+        }
+        if (value < 0 || value > CanonLensControlSource.MAX_FOCUS_POSITION) {
+            throw new IllegalArgumentException("'" + name + "' must be 0.."
+                    + CanonLensControlSource.MAX_FOCUS_POSITION + ", got: " + raw);
+        }
+        return value;
+    }
+
+    private static double optionalNonNegative(final CameraCommand c, final String name, final double fallback) {
+        final Object raw = c.getArgs().get(name);
+        if (raw == null) {
+            return fallback;
+        }
+        final double value;
+        if (raw instanceof Number) {
+            value = ((Number) raw).doubleValue();
+        } else {
+            try {
+                value = Double.parseDouble(String.valueOf(raw).trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("'" + name + "' must be a number, got: " + raw);
+            }
+        }
+        if (Double.isNaN(value) || value < 0) {
+            throw new IllegalArgumentException("'" + name + "' must be 0 or more, got: " + raw);
+        }
+        return value;
+    }
+
+    private static boolean requireBoolean(final CameraCommand c, final String name) {
+        final Object raw = c.getArgs().get(name);
+        if (raw instanceof Boolean) {
+            return (Boolean) raw;
+        }
+        if (raw != null) {
+            final String text = String.valueOf(raw).trim().toLowerCase();
+            if (text.equals("true")) {
+                return true;
+            }
+            if (text.equals("false")) {
+                return false;
+            }
+        }
+        throw new IllegalArgumentException("'" + c.getOp() + "' requires boolean argument '" + name
+                + "', got: " + raw);
+    }
+
     /** A 0..1 fraction argument, rejected loudly rather than silently clamped. */
     private static double requireFraction(final CameraCommand c, final String name) {
         final Object raw = c.getArgs().get(name);
@@ -343,6 +484,7 @@ public class CameraCommandService {
                         ? ((DelegatingCanonDriverWrapper) driver).activeDriverOrNull()
                         : driver;
         data.put("autoFocusSupported", supported && concrete instanceof CanonAutoFocusSource);
+        data.put("lensControlSupported", active != null && concrete instanceof CanonLensControlSource);
         // Live view is consumed over HTTP, not this protocol — a JSON channel
         // cannot carry 15fps of JPEG without wrecking the WebSocket.
         data.put("liveViewMjpeg", "/api/camera/liveview.mjpg");

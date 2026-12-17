@@ -14,7 +14,8 @@ import java.util.concurrent.ExecutionException;
  * driver actually supports live view — the JNI driver does not, and asking it
  * must fail loudly rather than silently return nothing.
  */
-public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource {
+public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource,
+        CanonLensControlSource {
 
     private final CameraDriverRegistry registry;
 
@@ -281,6 +282,48 @@ public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface
                     "Camera driver " + registry.getActive().getId() + " cannot auto-focus on a point");
         }
         return ((CanonAutoFocusSource) driver).focusAt(nx, ny);
+    }
+
+    // --- lens control -----------------------------------------------------
+
+    private CanonLensControlSource lensTarget() {
+        final CanonDriverWrapperInterface driver = target();
+        if (!(driver instanceof CanonLensControlSource)) {
+            throw new UnsupportedOperationException("Camera driver " + registry.getActive().getId()
+                    + " cannot drive the lens focus or switch lens IS; use the sdk driver");
+        }
+        return (CanonLensControlSource) driver;
+    }
+
+    @Override
+    public java.util.Map<String, Object> focusInit() throws Exception {
+        return lensTarget().focusInit();
+    }
+
+    @Override
+    public java.util.Map<String, Object> getFocusPosition() throws Exception {
+        return lensTarget().getFocusPosition();
+    }
+
+    @Override
+    public java.util.Map<String, Object> setFocusPosition(final long position, final Approach approach,
+                                                          final double overshoot) throws Exception {
+        return lensTarget().setFocusPosition(position, approach, overshoot);
+    }
+
+    @Override
+    public java.util.Map<String, Object> driveFocus(final DriveStep step) throws Exception {
+        return lensTarget().driveFocus(step);
+    }
+
+    @Override
+    public java.util.Map<String, Object> getLensIs() throws Exception {
+        return lensTarget().getLensIs();
+    }
+
+    @Override
+    public java.util.Map<String, Object> setLensIs(final boolean off) throws Exception {
+        return lensTarget().setLensIs(off);
     }
 
     @Override

@@ -5,8 +5,15 @@ import org.blackdread.camerabinding.jna.EdsFocusShiftSet;
 import nl.bytesoflife.inspector.CanonDriver;
 import nl.bytesoflife.inspector.CanonDriverListener;
 import nl.bytesoflife.inspector.CanonDriverWrapperInterface;
+import nl.bytesoflife.inspector.CameraOpException;
 import nl.bytesoflife.inspector.CanonAutoFocusSource;
+import nl.bytesoflife.inspector.CanonLensControlSource;
 import nl.bytesoflife.inspector.CanonLiveViewSource;
+import nl.bytesoflife.inspector.FocusMotion;
+import com.sun.jna.ptr.IntByReference;
+import org.blackdread.camerabinding.jna.EdsdkLibrary;
+import org.blackdread.cameraframework.api.command.builder.OpenSessionOptionBuilder;
+import org.blackdread.cameraframework.util.ReleaseUtil;
 import org.blackdread.camerabinding.jna.EdsdkLibrary.EdsCameraRef;
 import org.blackdread.camerabinding.jna.EdsPoint;
 import org.blackdread.camerabinding.jna.EdsSize;
@@ -77,7 +84,8 @@ import java.util.function.Function;
  * that with its {@code CommandDispatcher}, so every SDK touch here goes through
  * {@link #submit} rather than a local executor.
  */
-public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource {
+public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource,
+        CanonLensControlSource {
 
     private static final Logger logger = LoggerFactory.getLogger(CanonSdkDriverWrapper.class);
 
@@ -221,6 +229,10 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         if (suppressConnectionEvents) {
             return;
         }
+        // A real disconnect may be a power cycle or a lens change, and either loses
+        // the registered focus edges. The session refresh after a capture is
+        // suppressed above and keeps them: the camera stays on through it.
+        forgetFocusEdges();
         for (CanonDriverListener listener : listeners) {
             listener.onCameraDisconnect();
         }
@@ -618,7 +630,7 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
             return OK;
         }
         try {
-            cameraRef = await(camera.openSession());
+            cameraRef = openSessionWithLensProperties();
             sessionOpen = true;
 
             await(camera.getEvent().registerObjectEventCommand());
@@ -968,6 +980,436 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                 value -> camera.getProperty().setImageQualityAsync(EdsImageQuality.ofValue(value)));
     }
 
+    // --- lens: focus position memory and IS -------------------------------
+    //
+    // EDSDK 13.20.10, "Focus Position Memory" (6.27) and "Lens IS Settings" (6.29).
+    // The fork of canon-sdk-java carries some of these IDs, but they are used here
+    // by number so the code reads against the manual and does not depend on it.
+
+    /** Write, UInt32: 1 = register the current position as the near edge, 2 = as the far edge. */
+    private static final int PROP_REGISTER_FOCUS_EDGE = 0x0100046c;
+    /** Write, UInt32: 1 = drive to the near edge, 2 = drive to the far edge. */
+    private static final int PROP_DRIVE_FOCUS_TO_EDGE = 0x0100046d;
+    /** Read/write, UInt32: the focus position. */
+    private static final int PROP_FOCUS_POSITION = 0x0100046e;
+    /** Read/write, UInt32: 0 = Normal, 1 = IS Force OFF. */
+    private static final int PROP_LENS_IS_SETTING = 0x010004c0;
+
+    /** Pseudo-property that switches the properties above on, written before EdsOpenSession. */
+    private static final int PROP_ENABLE = 0x01000000;
+
+    /** {@code kEdsCameraCommand_DriveLensEvf}. */
+    private static final int CMD_DRIVE_LENS_EVF = 0x00000103;
+
+    private static final int EDGE_NEAR = 1;
+    private static final int EDGE_FAR = 2;
+
+    private static final int LENS_IS_NORMAL = 0;
+    private static final int LENS_IS_FORCE_OFF = 1;
+
+    /**
+     * Property id and the magic {@code inParam} that enables it, from the manual.
+     * Order as listed there; IS last.
+     */
+    private static final int[][] LENS_PROPERTY_ENABLES = {
+            {PROP_REGISTER_FOCUS_EDGE, 0x5B960B1C},
+            {PROP_DRIVE_FOCUS_TO_EDGE, 0x5AB16AAC},
+            {PROP_FOCUS_POSITION, 0x5F745B48},
+            {PROP_LENS_IS_SETTING, 0x2532744B},
+    };
+
+    /**
+     * Used when the position cannot be read (before the edges are registered it
+     * may not be), so an edge drive cannot be watched: just wait this long.
+     */
+    private static final long EDGE_DRIVE_BLIND_WAIT_MS = 4000;
+
+    /** True once focusInit has registered both edges since the camera last connected. */
+    private volatile boolean focusInitialised = false;
+    private volatile Long focusNear;
+    private volatile Long focusFar;
+
+    private void forgetFocusEdges() {
+        if (focusInitialised) {
+            logger.info("Focus edges forgotten: the camera disconnected, so they must be registered again");
+        }
+        focusInitialised = false;
+        focusNear = null;
+        focusFar = null;
+    }
+
+    /**
+     * Open the session with the lens properties enabled.
+     * <p>
+     * The manual: "If you do the following before an open session, the properties
+     * are enabled". canon-sdk-java's ordinary open finds the camera and opens it in
+     * one step, so there is no gap to write them in. Here the camera ref is fetched
+     * first, the enables are written to it, and then the session is opened on that
+     * ref ("open session only"), which is what the ordinary open would have done.
+     * <p>
+     * Should any of this not work, the ordinary open runs instead: the lens ops then
+     * fail, but everything that worked before still works.
+     */
+    private EdsCameraRef openSessionWithLensProperties() throws Exception {
+        final EdsCameraRef ref;
+        try {
+            ref = submit(CanonSdkDriverWrapper::firstCameraRef);
+        } catch (Exception e) {
+            logger.warn("Could not fetch the camera ref ahead of the session ({}); "
+                    + "opening without the lens properties", describe(e));
+            return await(camera.openSession());
+        }
+
+        submit(() -> {
+            enableLensProperties(ref);
+            return null;
+        });
+
+        try {
+            await(camera.openSession(new OpenSessionOptionBuilder()
+                    .setOpenSessionOnly(true)
+                    .setCameraRef(ref)
+                    .setRegisterObjectEvent(false)
+                    .setRegisterPropertyEvent(false)
+                    .setRegisterStateEvent(false)
+                    .build()));
+        } catch (Exception e) {
+            logger.warn("Opening the session on the prepared camera ref failed ({}); "
+                    + "falling back to the ordinary open, without the lens properties", describe(e));
+            try {
+                submit(() -> {
+                    ReleaseUtil.release(ref);
+                    return null;
+                });
+            } catch (Exception releaseFailure) {
+                logger.debug("Releasing the unused camera ref failed", releaseFailure);
+            }
+            return await(camera.openSession());
+        }
+
+        // What the ordinary open does after EdsOpenSession: hand the ref to the
+        // CanonCamera (its shoot/property commands use it) and register the
+        // framework's event handlers.
+        camera.setCameraRef(ref);
+        submit(() -> {
+            CanonFactory.cameraObjectEventLogic().registerCameraObjectEvent(ref);
+            CanonFactory.cameraPropertyEventLogic().registerCameraPropertyEvent(ref);
+            CanonFactory.cameraStateEventLogic().registerCameraStateEvent(ref);
+            return null;
+        });
+        logger.info("Camera session opened with the lens properties enabled");
+        return ref;
+    }
+
+    /** The first camera on the bus, retained; runs on the EDSDK thread. */
+    private static EdsCameraRef firstCameraRef() {
+        final EdsdkLibrary lib = CanonFactory.edsdkLibrary();
+        final EdsdkLibrary.EdsCameraListRef.ByReference listRef = new EdsdkLibrary.EdsCameraListRef.ByReference();
+        throwIfError(lib.EdsGetCameraList(listRef), "EdsGetCameraList");
+        try {
+            final IntByReference count = new IntByReference();
+            throwIfError(lib.EdsGetChildCount(listRef.getValue(), count), "EdsGetChildCount");
+            if (count.getValue() <= 0) {
+                throw EdsdkError.EDS_ERR_DEVICE_NOT_FOUND.getException();
+            }
+            final EdsCameraRef.ByReference cameraRef = new EdsCameraRef.ByReference();
+            throwIfError(lib.EdsGetChildAtIndex(listRef.getValue(), 0, cameraRef), "EdsGetChildAtIndex");
+            return cameraRef.getValue();
+        } finally {
+            ReleaseUtil.release(listRef);
+        }
+    }
+
+    private static void throwIfError(final int code, final String what) {
+        if (code != OK) {
+            final EdsdkError error = edsdkErrorOrNull(code);
+            if (error != null) {
+                throw error.getException();
+            }
+            throw new IllegalStateException(what + " failed: " + codeText(code));
+        }
+    }
+
+    /**
+     * Write the enables for the focus position and IS properties. Each is logged
+     * with its EDSDK result so the first run on a body shows which it accepts; a
+     * rejected one is not fatal.
+     */
+    private static void enableLensProperties(final EdsCameraRef ref) {
+        for (int[] enable : LENS_PROPERTY_ENABLES) {
+            final IntByReference data = new IntByReference(enable[0]);
+            final int code = CanonFactory.edsdkLibrary().EdsSetPropertyData(
+                    ref, PROP_ENABLE, enable[1], 4, data.getPointer());
+            if (code == OK) {
+                logger.info("Enabled lens property {} (0x{})", propertyName(enable[0]),
+                        Integer.toHexString(enable[0]));
+            } else {
+                logger.warn("Enabling lens property {} (0x{}) failed: {}", propertyName(enable[0]),
+                        Integer.toHexString(enable[0]), codeText(code));
+            }
+        }
+    }
+
+    private static String propertyName(final int propertyId) {
+        switch (propertyId) {
+            case PROP_REGISTER_FOCUS_EDGE:
+                return "RegisterFocusEdge";
+            case PROP_DRIVE_FOCUS_TO_EDGE:
+                return "DriveFocusToEdge";
+            case PROP_FOCUS_POSITION:
+                return "FocusPosition";
+            case PROP_LENS_IS_SETTING:
+                return "LensIsSetting";
+            default:
+                return "0x" + Integer.toHexString(propertyId);
+        }
+    }
+
+    @Override
+    public Map<String, Object> focusInit() throws Exception {
+        requireSessionForLens();
+        forgetFocusEdges();
+        final List<Map<String, Object>> moves = new ArrayList<>();
+
+        moves.add(driveToEdge(EDGE_NEAR));
+        writeUInt32(PROP_REGISTER_FOCUS_EDGE, EDGE_NEAR, "register near edge");
+        final long near = readFocusPosition();
+        logger.info("Near focus edge registered at {}", near);
+
+        moves.add(driveToEdge(EDGE_FAR));
+        writeUInt32(PROP_REGISTER_FOCUS_EDGE, EDGE_FAR, "register far edge");
+        final long far = readFocusPosition();
+        logger.info("Far focus edge registered at {}", far);
+
+        final long position = readFocusPosition();
+        focusNear = near;
+        focusFar = far;
+        focusInitialised = true;
+
+        final Map<String, Object> result = new LinkedHashMap<>();
+        result.put("near", near);
+        result.put("far", far);
+        result.put("position", position);
+        result.put("moves", moves);
+        return result;
+    }
+
+    @Override
+    public Map<String, Object> getFocusPosition() throws Exception {
+        requireSessionForLens();
+        final Map<String, Object> result = new LinkedHashMap<>();
+        result.put("position", readFocusPosition());
+        result.put("initialised", focusInitialised);
+        result.put("near", focusNear);
+        result.put("far", focusFar);
+        return result;
+    }
+
+    @Override
+    public Map<String, Object> setFocusPosition(final long position, final Approach approach,
+                                                final double overshoot) throws Exception {
+        requireSessionForLens();
+        if (position < 0 || position > MAX_FOCUS_POSITION) {
+            throw new IllegalArgumentException("position must be 0.." + MAX_FOCUS_POSITION + ", got " + position);
+        }
+        if (!focusInitialised) {
+            logger.warn("setFocusPosition({}) before focusInit: the position may not mean anything yet", position);
+        }
+        final List<Map<String, Object>> moves = new ArrayList<>();
+        if (approach != Approach.NONE) {
+            final boolean fromFar = approach == Approach.FAR;
+            final Long via = FocusMotion.approachPoint(position, fromFar, focusNear, focusFar, overshoot);
+            if (via == null) {
+                moves.add(driveToEdge(fromFar ? EDGE_FAR : EDGE_NEAR));
+            } else {
+                moves.add(moveTo(via));
+            }
+        }
+        final Map<String, Object> last = moveTo(position);
+        moves.add(last);
+
+        final Map<String, Object> result = new LinkedHashMap<>();
+        result.put("position", last.get("position"));
+        result.put("target", position);
+        result.put("approach", approach.name().toLowerCase());
+        result.put("initialised", focusInitialised);
+        result.put("moves", moves);
+        return result;
+    }
+
+    @Override
+    public Map<String, Object> driveFocus(final DriveStep step) throws Exception {
+        requireSessionForLens();
+        if (!liveViewRunning) {
+            throw new CameraOpException("LIVE_VIEW_REQUIRED",
+                    "Live view must be running to drive the lens (kEdsCameraCommand_DriveLensEvf)");
+        }
+        final boolean watch = focusInitialised;
+        final Long start = watch ? readFocusPosition() : null;
+        final int code = submit(() -> CanonFactory.edsdkLibrary().EdsSendCommand(
+                cameraRef, CMD_DRIVE_LENS_EVF, step.getEdsValue()));
+        failIfError(code, "DriveLensEvf " + step.getId());
+
+        final Map<String, Object> result = new LinkedHashMap<>();
+        result.put("step", step.getId());
+        result.put("initialised", watch);
+        if (watch) {
+            final FocusMotion.Still still = FocusMotion.waitUntilStill(this::readFocusPosition, start, Thread::sleep);
+            result.put("position", still.position);
+            result.put("settleMs", still.elapsedMs);
+            result.put("timedOut", still.timedOut);
+        }
+        return result;
+    }
+
+    @Override
+    public Map<String, Object> getLensIs() throws Exception {
+        requireSessionForLens();
+        return lensIsResult(readUInt32(PROP_LENS_IS_SETTING, "read LensIsSetting"));
+    }
+
+    @Override
+    public Map<String, Object> setLensIs(final boolean off) throws Exception {
+        requireSessionForLens();
+        writeUInt32(PROP_LENS_IS_SETTING, off ? LENS_IS_FORCE_OFF : LENS_IS_NORMAL,
+                "write LensIsSetting " + (off ? "IS Force OFF" : "Normal"));
+        final long readBack = readUInt32(PROP_LENS_IS_SETTING, "read LensIsSetting");
+        logger.info("Lens IS set to {} (reads back {})", off ? "Force OFF" : "Normal", readBack);
+        return lensIsResult(readBack);
+    }
+
+    private static Map<String, Object> lensIsResult(final long raw) {
+        final Map<String, Object> result = new LinkedHashMap<>();
+        result.put("off", raw == LENS_IS_FORCE_OFF);
+        result.put("raw", raw);
+        return result;
+    }
+
+    private void requireSessionForLens() {
+        if (!requireSession()) {
+            throw new CameraOpException("NO_SESSION", "No camera session open");
+        }
+    }
+
+    /**
+     * Drive to an edge and wait for the lens to stop. If the position cannot be
+     * read (before registration it may not be), wait a fixed time instead.
+     */
+    private Map<String, Object> driveToEdge(final int edge) throws Exception {
+        final String name = edge == EDGE_NEAR ? "near edge" : "far edge";
+        Long start;
+        try {
+            start = readFocusPosition();
+        } catch (CameraOpException e) {
+            start = null;
+        }
+        writeUInt32(PROP_DRIVE_FOCUS_TO_EDGE, edge, "drive to " + name);
+
+        final Map<String, Object> move = new LinkedHashMap<>();
+        move.put("move", name);
+        if (start == null) {
+            logger.info("Focus position unreadable before the drive to the {}; waiting {} ms",
+                    name, EDGE_DRIVE_BLIND_WAIT_MS);
+            Thread.sleep(EDGE_DRIVE_BLIND_WAIT_MS);
+            move.put("settleMs", EDGE_DRIVE_BLIND_WAIT_MS);
+            move.put("timedOut", false);
+            move.put("watched", false);
+            return move;
+        }
+        final FocusMotion.Still still = FocusMotion.waitUntilStill(this::readFocusPosition, start, Thread::sleep);
+        logger.info("Drive to {}: {} -> {} in {} ms{}", name, start, still.position, still.elapsedMs,
+                still.timedOut ? " (timed out)" : "");
+        move.put("from", start);
+        move.put("position", still.position);
+        move.put("settleMs", still.elapsedMs);
+        move.put("timedOut", still.timedOut);
+        move.put("watched", true);
+        return move;
+    }
+
+    /** Write a focus position and wait for the lens to stop. */
+    private Map<String, Object> moveTo(final long target) throws Exception {
+        final long start = readFocusPosition();
+        writeUInt32(PROP_FOCUS_POSITION, target, "set FocusPosition " + target);
+        final FocusMotion.Still still = FocusMotion.waitUntilStill(this::readFocusPosition, start, Thread::sleep);
+        logger.info("Focus move to {}: {} -> {} in {} ms{}", target, start, still.position, still.elapsedMs,
+                still.timedOut ? " (timed out)" : "");
+        final Map<String, Object> move = new LinkedHashMap<>();
+        move.put("move", "position");
+        move.put("target", target);
+        move.put("from", start);
+        move.put("position", still.position);
+        move.put("settleMs", still.elapsedMs);
+        move.put("timedOut", still.timedOut);
+        return move;
+    }
+
+    private long readFocusPosition() throws Exception {
+        return readUInt32(PROP_FOCUS_POSITION, "read FocusPosition");
+    }
+
+    /** Read a UInt32 property on the EDSDK thread, as an unsigned long. */
+    private long readUInt32(final int propertyId, final String what) throws Exception {
+        final int[] code = new int[1];
+        final long value = submit(() -> {
+            final IntByReference out = new IntByReference();
+            code[0] = CanonFactory.edsdkLibrary().EdsGetPropertyData(
+                    cameraRef, propertyId, 0, 4, out.getPointer());
+            return Integer.toUnsignedLong(out.getValue());
+        });
+        failIfError(code[0], what);
+        return value;
+    }
+
+    /** Write a UInt32 property on the EDSDK thread. */
+    private void writeUInt32(final int propertyId, final long value, final String what) throws Exception {
+        final int code = submit(() -> {
+            final IntByReference in = new IntByReference((int) value);
+            return CanonFactory.edsdkLibrary().EdsSetPropertyData(
+                    cameraRef, propertyId, 0, 4, in.getPointer());
+        });
+        failIfError(code, what);
+    }
+
+    /**
+     * Turn a non-zero EDSDK result into a {@link CameraOpException} carrying the
+     * code, logged with its name and hex so a first run on new hardware says
+     * exactly what the camera refused.
+     */
+    private void failIfError(final int code, final String what) {
+        if (code == OK) {
+            return;
+        }
+        final String text = codeText(code);
+        logger.error("Lens command '{}' failed: {}", what, text);
+        final EdsdkError error = edsdkErrorOrNull(code);
+        if (error != null && isConnectionLost(error)) {
+            handleCameraLost(what + " -> " + error);
+        }
+        throw new CameraOpException("EDSDK_" + code, what + " failed: " + text);
+    }
+
+    private static EdsdkError edsdkErrorOrNull(final int code) {
+        for (EdsdkError error : EdsdkError.values()) {
+            if (error.value() == code) {
+                return error;
+            }
+        }
+        return null;
+    }
+
+    /** {@code EDS_ERR_NOT_SUPPORTED (0x00000007)}, or the bare hex if EDSDK's table lacks it. */
+    private static String codeText(final int code) {
+        final EdsdkError error = edsdkErrorOrNull(code);
+        final String hex = String.format("0x%08X", code);
+        return error == null ? "unknown EDSDK error " + hex : error.name() + " (" + hex + ")";
+    }
+
+    private static String describe(final Exception e) {
+        final int code = codeOf(e);
+        return code >= 0 ? codeText(code) : String.valueOf(e.getMessage());
+    }
+
     // --- live view --------------------------------------------------------
 
     @Override
@@ -1171,6 +1613,7 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
             sessionInvalidated();
             cameraRef = null;
         }
+        forgetFocusEdges();
         if (wasOpen) {
             logger.warn("Camera session lost ({}), will try to reconnect", reason);
             handleDisconnect();
