@@ -142,9 +142,17 @@ including results for requests it did not send. Make request ids unique per clie
 
 | op | args | data |
 |---|---|---|
-| `status` | — | `{driver, drivers[], ready, liveViewSupported, liveViewMjpeg, liveViewJpeg}` where `drivers[]` is `[{id, label, active, liveView}]` |
+| `status` | — | `{driver, drivers[], ready, tempStatus, liveViewSupported, liveViewMjpeg, liveViewJpeg}` where `drivers[]` is `[{id, label, active, liveView}]` |
 | `listDrivers` | — | `{drivers: [{id, label, active, liveView}]}` |
 | `selectDriver` | `driver` | full status plus `started` (did it come up ready) |
+
+`tempStatus` is the camera's temperature status, EDSDK `kEdsPropID_TempStatus`: a level, not
+degrees. `0` is normal; higher values mean the camera warns about heat or restricts itself
+because of it. mohican passes the number on as the camera gives it; what each level above 0
+means has not been checked against the EDSDK reference or an R8. It is `null` when there is
+no session, when the camera does not report it (logged once), and on the `jni` driver; the
+simulator always says `0`. `takePhotoToFile` and each photo of `captureStack` carry the same
+field, read right after the photo.
 
 `selectDriver` returns `ok: true` with `started: false` when the driver was selected but
 could not come up — e.g. asking for `jni` on a Mac. That is a successful switch to a
@@ -312,8 +320,8 @@ Nothing waits a fixed time: a busy camera (`EDS_ERR_DEVICE_BUSY`) is asked again
 
 | op | args | data |
 |---|---|---|
-| `takePhotoToFile` | `path`, `liveView?` (`off` \| `keep`, default `off`), `saveTo?` (`host` \| `both`, default `host`) | `{file, bytes, shootMs, transferMs}` |
-| `captureStack` | `positions`, `folder`, `prefix?` (default `frame_`), `approach?` (`far` \| `near` \| `none`, default `far`), `settleMs?` (default `0`), `overshoot?` (default `0.05`), `liveView?` (`off` \| `move` \| `keep`, default `off`), `saveTo?` (`host` \| `both`, default `host`) | `{files: [{file, position, reachedPosition, focusMs, shootMs, transferMs, bytes}], totalMs}` |
+| `takePhotoToFile` | `path`, `liveView?` (`off` \| `keep`, default `off`), `saveTo?` (`host` \| `both`, default `host`) | `{file, bytes, shootMs, transferMs, tempStatus}` |
+| `captureStack` | `positions`, `folder`, `prefix?` (default `frame_`), `approach?` (`far` \| `near` \| `none`, default `far`), `settleMs?` (default `0`), `overshoot?` (default `0.05`), `liveView?` (`off` \| `move` \| `keep`, default `off`), `saveTo?` (`host` \| `both`, default `host`) | `{files: [{file, position, reachedPosition, focusMs, shootMs, transferMs, bytes, tempStatus}], totalMs}` |
 
 ```json
 { "id": "c-9", "op": "captureStack",
@@ -333,7 +341,7 @@ Nothing waits a fixed time: a busy camera (`EDS_ERR_DEVICE_BUSY`) is asked again
   `transferMs` is the download into the file. `reachedPosition` is the focus position read
   back after the move (null if it was not readable). `totalMs` covers the whole op,
   including stopping live view and setting `SaveTo`. Each photo is also logged at INFO:
-  `Stack photo 3/8: position … (reached …), focus … ms, shoot … ms, transfer … ms, … bytes -> frame_03.jpg`.
+  `Stack photo 3/8: position … (reached …), focus … ms, shoot … ms, transfer … ms, … bytes, temp status … -> frame_03.jpg`.
 - **Live view** (`liveView`): with `off`, live view is stopped before the first photo, stays
   off for the whole series and comes back once at the end, for whoever is still watching
   the stream (the stream itself stays open; it tolerates about 60 s without frames). `move`

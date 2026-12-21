@@ -10,6 +10,7 @@ import nl.bytesoflife.inspector.CanonAutoFocusSource;
 import nl.bytesoflife.inspector.CanonHostCaptureSource;
 import nl.bytesoflife.inspector.CanonLensControlSource;
 import nl.bytesoflife.inspector.CanonLiveViewSource;
+import nl.bytesoflife.inspector.CanonTemperatureSource;
 import nl.bytesoflife.inspector.FocusMotion;
 import com.sun.jna.ptr.IntByReference;
 import org.blackdread.camerabinding.jna.EdsdkLibrary;
@@ -92,7 +93,7 @@ import java.util.function.Function;
  * {@link #submit} rather than a local executor.
  */
 public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource,
-        CanonLensControlSource, CanonHostCaptureSource {
+        CanonLensControlSource, CanonHostCaptureSource, CanonTemperatureSource {
 
     private static final Logger logger = LoggerFactory.getLogger(CanonSdkDriverWrapper.class);
 
@@ -1414,6 +1415,39 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         return code >= 0 ? codeText(code) : String.valueOf(e.getMessage());
     }
 
+    // --- temperature ------------------------------------------------------
+
+    private static final int PROP_TEMP_STATUS = EdsPropertyID.kEdsPropID_TempStatus.value();
+
+    /** So a body that does not report the status says so once, not per photo. */
+    private volatile boolean tempStatusRefusalLogged = false;
+
+    @Override
+    public Long getTempStatus() {
+        if (!sessionOpen || cameraRef == null) {
+            return null;
+        }
+        try {
+            final int[] code = new int[1];
+            final long value = submit(() -> {
+                final IntByReference out = new IntByReference();
+                code[0] = CanonFactory.edsdkLibrary().EdsGetPropertyData(cameraRef, PROP_TEMP_STATUS, 0, 4,
+                        out.getPointer());
+                return Integer.toUnsignedLong(out.getValue());
+            });
+            if (code[0] == OK) {
+                return value;
+            }
+            if (!tempStatusRefusalLogged) {
+                tempStatusRefusalLogged = true;
+                logger.info("The camera does not report its temperature status now: {}", codeText(code[0]));
+            }
+        } catch (Exception e) {
+            logger.debug("Reading the temperature status failed", e);
+        }
+        return null;
+    }
+
     // --- photos straight to a file ------------------------------------------
     //
     // takePhoto saves to the card, and reading that photo back costs a fixed wait,
@@ -1491,8 +1525,9 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         try {
             final long prepareMs = msSince(started);
             final Map<String, Object> shot = shootToFile(capture, file);
-            logger.info("Photo to file: prepare {} ms, shoot {} ms, transfer {} ms, {} bytes -> {}", prepareMs,
-                    shot.get("shootMs"), shot.get("transferMs"), shot.get("bytes"), file);
+            logger.info("Photo to file: prepare {} ms, shoot {} ms, transfer {} ms, {} bytes, temp status {} -> {}",
+                    prepareMs, shot.get("shootMs"), shot.get("transferMs"), shot.get("bytes"),
+                    shot.get("tempStatus"), file);
             final Map<String, Object> result = new LinkedHashMap<>();
             result.put("file", file.getPath());
             result.putAll(shot);
@@ -1534,8 +1569,9 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                     entry.putAll(shot);
                     files.add(entry);
                     logger.info("Stack photo {}/{}: position {} (reached {}), focus {} ms, shoot {} ms, "
-                                    + "transfer {} ms, {} bytes -> {}", i + 1, count, position, reached, focusMs,
-                            shot.get("shootMs"), shot.get("transferMs"), shot.get("bytes"), file.getName());
+                                    + "transfer {} ms, {} bytes, temp status {} -> {}", i + 1, count, position,
+                            reached, focusMs, shot.get("shootMs"), shot.get("transferMs"), shot.get("bytes"),
+                            shot.get("tempStatus"), file.getName());
                 } catch (Exception e) {
                     if (e instanceof InterruptedException) {
                         Thread.currentThread().interrupt();
@@ -1732,6 +1768,7 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         shot.put("shootMs", shootMs);
         shot.put("transferMs", msSince(transferStarted));
         shot.put("bytes", bytes);
+        shot.put("tempStatus", getTempStatus());
         return shot;
     }
 

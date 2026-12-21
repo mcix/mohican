@@ -11,6 +11,7 @@ import nl.bytesoflife.inspector.CanonLensControlSource;
 import nl.bytesoflife.inspector.FocusMotion;
 import nl.bytesoflife.inspector.DelegatingCanonDriverWrapper;
 import nl.bytesoflife.inspector.CanonLiveViewSource;
+import nl.bytesoflife.inspector.CanonTemperatureSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -367,6 +368,7 @@ public class CameraCommandService {
         data.put("driver", activeDriverId());
         data.put("drivers", drivers());
         data.put("ready", safeReady());
+        data.put("tempStatus", tempStatus());
         data.putAll(liveViewStatus());
         return data;
     }
@@ -691,6 +693,15 @@ public class CameraCommandService {
                         + "'. Known: iso, aperture, shutterSpeed, quality, whiteBalance");
         }
         return data;
+    }
+
+    /** The camera's raw temperature status, or null when the driver or camera cannot say. */
+    private Long tempStatus() {
+        try {
+            return driver instanceof CanonTemperatureSource ? ((CanonTemperatureSource) driver).getTempStatus() : null;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     private boolean safeReady() {

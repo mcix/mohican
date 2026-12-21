@@ -80,6 +80,7 @@ class CameraHostCaptureCommandTest {
         assertTrue(photo.get("shootMs") instanceof Long);
         assertTrue(photo.get("transferMs") instanceof Long);
         assertEquals(target.length(), photo.get("bytes"));
+        assertEquals(0L, photo.get("tempStatus"));
         assertNotNull(ImageIO.read(target), "a readable JPEG");
     }
 
@@ -120,6 +121,7 @@ class CameraHostCaptureCommandTest {
             assertEquals(expected.getPath(), entry.get("file"));
             assertEquals(positions.get(i), entry.get("position"));
             assertEquals(positions.get(i), entry.get("reachedPosition"));
+            assertEquals(0L, entry.get("tempStatus"));
             for (String timing : new String[]{"focusMs", "shootMs", "transferMs"}) {
                 assertTrue(entry.get(timing) instanceof Long, timing);
             }
@@ -189,8 +191,9 @@ class CameraHostCaptureCommandTest {
     }
 
     @Test
-    void statusReportsHostCapture() {
+    void statusReportsHostCaptureAndTempStatus() {
         assertEquals(true, data(run("status")).get("hostCaptureSupported"));
+        assertEquals(0L, data(run("status")).get("tempStatus"));
     }
 
     @Test
@@ -203,5 +206,6 @@ class CameraHostCaptureCommandTest {
                 "path", new File(folder, "p.jpg").getPath()).getErrorCode());
         assertFalse(folder.exists());
         assertEquals(false, data(run("status")).get("hostCaptureSupported"));
+        assertNull(data(run("status")).get("tempStatus"));
     }
 }

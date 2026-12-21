@@ -22,7 +22,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource,
-        CanonLensControlSource, CanonHostCaptureSource {
+        CanonLensControlSource, CanonHostCaptureSource, CanonTemperatureSource {
 
     private static final Logger logger = LoggerFactory.getLogger(SimulatedCanonDriverWrapper.class);
 
@@ -457,6 +457,12 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         return move;
     }
 
+    /** Always normal: the simulated camera does not heat up. */
+    @Override
+    public Long getTempStatus() {
+        return isReady() ? 0L : null;
+    }
+
     // --- simulated photos straight to a file -----------------------------
     // Real JPEG files, so a page that fuses a stack can be driven with no camera.
     // Each one is labelled with its focus position and file name.
@@ -475,6 +481,7 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         result.put("bytes", bytes);
         result.put("shootMs", 0L);
         result.put("transferMs", (System.nanoTime() - started) / 1_000_000);
+        result.put("tempStatus", getTempStatus());
         return result;
     }
 
@@ -506,6 +513,7 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
                 entry.put("shootMs", 0L);
                 entry.put("transferMs", (System.nanoTime() - transferStarted) / 1_000_000);
                 entry.put("bytes", bytes);
+                entry.put("tempStatus", getTempStatus());
                 files.add(entry);
             } catch (Exception e) {
                 if (e instanceof InterruptedException) {

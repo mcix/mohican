@@ -15,7 +15,7 @@ import java.util.concurrent.ExecutionException;
  * must fail loudly rather than silently return nothing.
  */
 public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource,
-        CanonLensControlSource, CanonHostCaptureSource {
+        CanonLensControlSource, CanonHostCaptureSource, CanonTemperatureSource {
 
     private final CameraDriverRegistry registry;
 
@@ -309,6 +309,14 @@ public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface
     public java.util.Map<String, Object> setFocusPosition(final long position, final Approach approach,
                                                           final double overshoot) throws Exception {
         return lensTarget().setFocusPosition(position, approach, overshoot);
+    }
+
+    // --- temperature ------------------------------------------------------
+
+    @Override
+    public Long getTempStatus() {
+        final CanonDriverWrapperInterface driver = activeDriverOrNull();
+        return driver instanceof CanonTemperatureSource ? ((CanonTemperatureSource) driver).getTempStatus() : null;
     }
 
     // --- photos straight to a file ----------------------------------------
