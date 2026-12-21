@@ -293,6 +293,69 @@ logged (`Enabled lens property …` or `Enabling lens property … failed: <EDSD
 the log shows whether the body accepted them. If fetching the camera ahead of the session
 fails, the session is opened the ordinary way and only the lens ops are affected.
 
+#### Photos straight to a file (`takePhotoToFile`, `captureStack`)
+
+For a client that runs on the same PC as mohican (the PCB scanner page). The photo is
+written to a path on that PC and never travels over the WebSocket. `takePhoto` +
+`getLastImage` save to the card and read it back, which costs a fixed 2.5 s wait, a session
+rebuild, a card listing, a download and Base64; these ops skip all of that:
+
+1. `SaveTo` is set to the host (`kEdsSaveTo_Host`) and `EdsSetCapacity` is called (the
+   camera refuses to shoot when it thinks the host is full).
+2. The shutter is pressed (`PressShutterButton` `Completely_NonAF`, then `OFF`).
+3. The camera offers the image with `kEdsObjectEvent_DirItemRequestTransfer`; that item is
+   downloaded into the file (`EdsDownload`, `EdsDownloadComplete`).
+4. At the end `SaveTo` is set back to what it was, so `takePhoto` + `getLastImage` work as before.
+
+Nothing waits a fixed time: a busy camera (`EDS_ERR_DEVICE_BUSY`) is asked again after
+100, 200, … 500 ms, for at most 15 s per command.
+
+| op | args | data |
+|---|---|---|
+| `takePhotoToFile` | `path`, `liveView?` (`off` \| `keep`, default `off`), `saveTo?` (`host` \| `both`, default `host`) | `{file, bytes, shootMs, transferMs}` |
+| `captureStack` | `positions`, `folder`, `prefix?` (default `frame_`), `approach?` (`far` \| `near` \| `none`, default `far`), `settleMs?` (default `0`), `overshoot?` (default `0.05`), `liveView?` (`off` \| `move` \| `keep`, default `off`), `saveTo?` (`host` \| `both`, default `host`) | `{files: [{file, position, reachedPosition, focusMs, shootMs, transferMs, bytes}], totalMs}` |
+
+```json
+{ "id": "c-9", "op": "captureStack",
+  "args": { "positions": [2147480000, 2147470000, 2147460000],
+            "folder": "C:\\ScannerUI\\stacks\\20261221-112016" } }
+```
+
+- **`path` / `folder`** must be absolute paths on the PC running mohican. Missing folders are
+  created; an existing file is replaced.
+- **`captureStack` files** are named `<prefix>NN.jpg`, numbered from `01` in the order of
+  `positions`. Per position: move the focus, wait `settleMs`, shoot, save. `approach` and
+  `overshoot` (as for `setFocusPosition`) apply to the first move only; later moves go
+  straight to their target, because a stack runs in one direction. The lens stays at the
+  last position. At most 200 positions; `settleMs` at most 10000.
+- **Timings**, all in ms: `focusMs` is the lens move including `settleMs`; `shootMs` runs from
+  the shutter command until the camera offers the image (busy retries and exposure included);
+  `transferMs` is the download into the file. `reachedPosition` is the focus position read
+  back after the move (null if it was not readable). `totalMs` covers the whole op,
+  including stopping live view and setting `SaveTo`. Each photo is also logged at INFO:
+  `Stack photo 3/8: position … (reached …), focus … ms, shoot … ms, transfer … ms, … bytes -> frame_03.jpg`.
+- **Live view** (`liveView`): with `off`, live view is stopped before the first photo, stays
+  off for the whole series and comes back once at the end, for whoever is still watching
+  the stream (the stream itself stays open; it tolerates about 60 s without frames). `move`
+  (stack only) brings live view up for each lens move and down again before each shot; use
+  it if the lens does not move with live view off. `keep` leaves live view alone and shoots
+  with it running.
+- **`saveTo: "both"`** also writes each photo to the card.
+- **Image quality must be a single JPEG.** The first file the camera offers for a shot is
+  saved under the `.jpg` name; a second one (RAW+JPEG) is refused and logged.
+- **Errors.** A failing stack reports the photo, e.g. `photo 3 of 8 (position 2147460000): …`;
+  files of the photos before it stay on disk. Whatever happens, `SaveTo` is restored and
+  live view comes back. Codes: `EDSDK_<n>` for a camera refusal, `NO_TRANSFER` when the
+  camera did not offer the image within 30 s of the shutter command, `BAD_PATH` when a
+  folder cannot be created, `NO_SESSION`, and `BAD_REQUEST` for bad arguments.
+
+`jni` answers `UNSUPPORTED`. The simulator writes real JPEGs labelled with the focus
+position and file name. `status` reports `hostCaptureSupported`.
+
+> Not yet measured on the R8: whether it accepts `SaveTo` Host with `EdsSetCapacity`,
+> whether the lens moves with live view off (`liveView: "off"` assumes it does), and the
+> per-photo times.
+
 #### Live view
 
 `liveViewStatus` returns `{liveViewSupported, liveViewMjpeg, liveViewJpeg}`. The frames

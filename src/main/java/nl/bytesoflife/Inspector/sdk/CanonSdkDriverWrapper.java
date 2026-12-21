@@ -7,6 +7,7 @@ import nl.bytesoflife.inspector.CanonDriverListener;
 import nl.bytesoflife.inspector.CanonDriverWrapperInterface;
 import nl.bytesoflife.inspector.CameraOpException;
 import nl.bytesoflife.inspector.CanonAutoFocusSource;
+import nl.bytesoflife.inspector.CanonHostCaptureSource;
 import nl.bytesoflife.inspector.CanonLensControlSource;
 import nl.bytesoflife.inspector.CanonLiveViewSource;
 import nl.bytesoflife.inspector.FocusMotion;
@@ -15,6 +16,8 @@ import org.blackdread.camerabinding.jna.EdsdkLibrary;
 import org.blackdread.cameraframework.api.command.builder.OpenSessionOptionBuilder;
 import org.blackdread.cameraframework.util.ReleaseUtil;
 import org.blackdread.camerabinding.jna.EdsdkLibrary.EdsCameraRef;
+import org.blackdread.camerabinding.jna.EdsdkLibrary.EdsDirectoryItemRef;
+import org.blackdread.camerabinding.jna.EdsCapacity;
 import org.blackdread.camerabinding.jna.EdsPoint;
 import org.blackdread.camerabinding.jna.EdsSize;
 import org.blackdread.cameraframework.api.CallableCommand;
@@ -32,6 +35,7 @@ import org.blackdread.cameraframework.api.constant.EdsObjectEvent;
 import org.blackdread.cameraframework.api.constant.EdsImageQuality;
 import org.blackdread.cameraframework.api.constant.EdsPropertyID;
 import org.blackdread.cameraframework.api.constant.EdsSaveTo;
+import org.blackdread.cameraframework.api.constant.EdsShutterButton;
 import org.blackdread.cameraframework.api.constant.EdsStateEvent;
 import org.blackdread.cameraframework.api.constant.EdsTv;
 import org.blackdread.cameraframework.api.constant.EdsWhiteBalance;
@@ -50,11 +54,14 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -85,7 +92,7 @@ import java.util.function.Function;
  * {@link #submit} rather than a local executor.
  */
 public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource,
-        CanonLensControlSource {
+        CanonLensControlSource, CanonHostCaptureSource {
 
     private static final Logger logger = LoggerFactory.getLogger(CanonSdkDriverWrapper.class);
 
@@ -371,7 +378,9 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                 }
                 try {
                     synchronized (this) {
-                        if (liveViewRunning) {
+                        if (liveViewRunning || liveViewHold) {
+                            // Held: a series of photos is running, and it brings
+                            // live view back itself when it ends.
                             return;
                         }
                         submit(() -> {
@@ -507,7 +516,7 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                     scheduleReconnect("health check found no session");
                     return;
                 }
-                if (liveViewRunning || pendingCapture.get() != null) {
+                if (liveViewRunning || pendingCapture.get() != null || pendingTransfers != null) {
                     return; // busy; a failing command would tell us anyway
                 }
                 final int connected = submit(() -> CanonFactory.cameraLogic().getCameraConnectedCount());
@@ -557,6 +566,12 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                     if (latch != null) {
                         latch.countDown();
                     }
+                }
+                if (event.getObjectEvent() == EdsObjectEvent.kEdsObjectEvent_DirItemRequestTransfer) {
+                    // A SaveTo Host shot: the camera holds the image until we
+                    // download or cancel it. The handler owns this ref, so whoever
+                    // takes it from here releases it.
+                    onTransferOffered(new EdsDirectoryItemRef(event.getBaseRef().getPointer()));
                 }
             };
             cameraStateListener = event -> {
@@ -1370,7 +1385,7 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
             return;
         }
         final String text = codeText(code);
-        logger.error("Lens command '{}' failed: {}", what, text);
+        logger.error("Camera command '{}' failed: {}", what, text);
         final EdsdkError error = edsdkErrorOrNull(code);
         if (error != null && isConnectionLost(error)) {
             handleCameraLost(what + " -> " + error);
@@ -1399,6 +1414,391 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         return code >= 0 ? codeText(code) : String.valueOf(e.getMessage());
     }
 
+    // --- photos straight to a file ------------------------------------------
+    //
+    // takePhoto saves to the card, and reading that photo back costs a fixed wait,
+    // a session rebuild, a card listing and a download. Here the camera is told to
+    // save to the host instead: after the shutter it offers the image with
+    // kEdsObjectEvent_DirItemRequestTransfer, and that one item is downloaded into
+    // the caller's file. No wait, no session rebuild, no listing.
+
+    private static final int PROP_SAVE_TO = EdsPropertyID.kEdsPropID_SaveTo.value();
+
+    /** How long a busy camera is retried before a host-capture command gives up. */
+    private static final long BUSY_RETRY_TIMEOUT_MS = 15_000;
+    private static final long BUSY_RETRY_START_MS = 100;
+    private static final long BUSY_RETRY_MAX_STEP_MS = 500;
+
+    /** How long after the shutter command the camera may take to offer the image. */
+    private static final long TRANSFER_OFFER_TIMEOUT_MS = 30_000;
+
+    /**
+     * Where transfer offers go while a host capture runs; null otherwise. Guarded by
+     * {@link #transferLock} so an offer can never slip in behind the final drain.
+     */
+    private volatile BlockingQueue<EdsDirectoryItemRef> pendingTransfers;
+    private final Object transferLock = new Object();
+
+    /** While set, nothing but the host capture itself starts live view. */
+    private volatile boolean liveViewHold = false;
+
+    /** One takePhotoToFile or captureStack, from SaveTo Host to SaveTo restored. */
+    private static final class HostCapture {
+        final LiveViewMode liveView;
+        final SaveTo saveTo;
+        final BlockingQueue<EdsDirectoryItemRef> transfers = new LinkedBlockingQueue<>();
+        Long previousSaveTo;
+        boolean saveToChanged;
+        boolean liveViewStopped;
+        int shots;
+
+        HostCapture(final LiveViewMode liveView, final SaveTo saveTo) {
+            this.liveView = liveView;
+            this.saveTo = saveTo;
+        }
+    }
+
+    /** Called from the EDSDK event handler; must not wait on the EDSDK thread. */
+    private void onTransferOffered(final EdsDirectoryItemRef item) {
+        synchronized (transferLock) {
+            if (pendingTransfers != null) {
+                pendingTransfers.offer(item);
+                return;
+            }
+        }
+        // Nobody is waiting (a photo offered after its op gave up). Unanswered, the
+        // camera would keep waiting for the host.
+        RECONNECT.execute(() -> cancelTransfer(item));
+    }
+
+    private void cancelTransfer(final EdsDirectoryItemRef item) {
+        try {
+            submit(() -> {
+                CanonSdkStorage.cancelTransfer(item);
+                return null;
+            });
+        } catch (Exception e) {
+            logger.warn("Could not cancel an unexpected transfer request", e);
+        }
+    }
+
+    @Override
+    public Map<String, Object> takePhotoToFile(final File file, final LiveViewMode liveView, final SaveTo saveTo)
+            throws Exception {
+        requireSessionForLens();
+        final long started = System.nanoTime();
+        final HostCapture capture = beginHostCapture(liveView, saveTo);
+        try {
+            final long prepareMs = msSince(started);
+            final Map<String, Object> shot = shootToFile(capture, file);
+            logger.info("Photo to file: prepare {} ms, shoot {} ms, transfer {} ms, {} bytes -> {}", prepareMs,
+                    shot.get("shootMs"), shot.get("transferMs"), shot.get("bytes"), file);
+            final Map<String, Object> result = new LinkedHashMap<>();
+            result.put("file", file.getPath());
+            result.putAll(shot);
+            return result;
+        } finally {
+            endHostCapture(capture);
+        }
+    }
+
+    @Override
+    public Map<String, Object> captureStack(final StackRequest request) throws Exception {
+        requireSessionForLens();
+        final long started = System.nanoTime();
+        final int count = request.positions.size();
+        final List<Map<String, Object>> files = new ArrayList<>();
+        final HostCapture capture = beginHostCapture(request.liveView, request.saveTo);
+        try {
+            logger.info("Stack of {} photos: prepared in {} ms (live view {}, save to {})", count, msSince(started),
+                    request.liveView.name().toLowerCase(), request.saveTo.name().toLowerCase());
+            for (int i = 0; i < count; i++) {
+                final long position = request.positions.get(i);
+                final File file = request.files.get(i);
+                try {
+                    final long focusStarted = System.nanoTime();
+                    final Long reached = moveFocusForStack(position,
+                            i == 0 ? request.approach : Approach.NONE, request.overshoot,
+                            request.liveView == LiveViewMode.MOVE);
+                    if (request.settleMs > 0) {
+                        Thread.sleep(request.settleMs);
+                    }
+                    final long focusMs = msSince(focusStarted);
+                    final Map<String, Object> shot = shootToFile(capture, file);
+
+                    final Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("file", file.getPath());
+                    entry.put("position", position);
+                    entry.put("reachedPosition", reached);
+                    entry.put("focusMs", focusMs);
+                    entry.putAll(shot);
+                    files.add(entry);
+                    logger.info("Stack photo {}/{}: position {} (reached {}), focus {} ms, shoot {} ms, "
+                                    + "transfer {} ms, {} bytes -> {}", i + 1, count, position, reached, focusMs,
+                            shot.get("shootMs"), shot.get("transferMs"), shot.get("bytes"), file.getName());
+                } catch (Exception e) {
+                    if (e instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
+                    final String message = "photo " + (i + 1) + " of " + count + " (position " + position + "): "
+                            + e.getMessage();
+                    logger.error("Stack failed at {}", message);
+                    throw new CameraOpException(opCodeOf(e), message);
+                }
+            }
+        } finally {
+            endHostCapture(capture);
+        }
+        final long totalMs = msSince(started);
+        logger.info("Stack of {} photos done in {} ms ({} ms per photo)", count, totalMs, totalMs / count);
+        final Map<String, Object> result = new LinkedHashMap<>();
+        result.put("files", files);
+        result.put("totalMs", totalMs);
+        return result;
+    }
+
+    /**
+     * One lens move of a stack.
+     *
+     * @param withLiveView bring live view up for the move and down again before the shot
+     * @return the position read back once the lens stopped, or null if it was never readable
+     */
+    private Long moveFocusForStack(final long position, final Approach approach, final double overshoot,
+                                   final boolean withLiveView) throws Exception {
+        if (withLiveView) {
+            commandWhenNotBusy("start live view for the lens move", () -> {
+                try {
+                    CanonFactory.liveViewLogic().beginLiveView(cameraRef, EdsEvfOutputDevice.kEdsEvfOutputDevice_PC);
+                    return OK;
+                } catch (EdsdkErrorException e) {
+                    return e.getEdsdkError().value();
+                }
+            });
+            liveViewRunning = true;
+        }
+        final Map<String, Object> moved;
+        try {
+            moved = setFocusPosition(position, approach, overshoot);
+        } finally {
+            if (withLiveView) {
+                synchronized (this) {
+                    stopLiveView();
+                }
+            }
+        }
+        @SuppressWarnings("unchecked")
+        final List<Map<String, Object>> moves = (List<Map<String, Object>>) moved.get("moves");
+        final Map<String, Object> last = moves.get(moves.size() - 1);
+        final Long reached = (Long) last.get("position");
+        final Object from = last.get("from");
+        if (reached == null) {
+            logger.warn("Stack: the focus position was not readable after the move to {}; "
+                    + "cannot tell whether the lens moved", position);
+        } else if (reached.equals(from) && reached != position) {
+            logger.warn("Stack: the lens did not move (still at {}, asked for {})", reached, position);
+        }
+        return reached;
+    }
+
+    /** Live view down (unless kept), SaveTo to the host, capacity set. Undone by {@link #endHostCapture}. */
+    private HostCapture beginHostCapture(final LiveViewMode liveView, final SaveTo saveTo) throws Exception {
+        final HostCapture capture = new HostCapture(liveView, saveTo);
+        try {
+            if (liveView != LiveViewMode.KEEP) {
+                synchronized (this) {
+                    liveViewHold = true;
+                    if (liveViewRunning) {
+                        stopLiveView();
+                        capture.liveViewStopped = true;
+                    }
+                }
+            }
+            synchronized (transferLock) {
+                pendingTransfers = capture.transfers;
+            }
+
+            capture.previousSaveTo = readSaveTo();
+            final EdsSaveTo target = saveTo == SaveTo.BOTH ? EdsSaveTo.kEdsSaveTo_Both : EdsSaveTo.kEdsSaveTo_Host;
+            capture.saveToChanged = true;
+            commandWhenNotBusy("set SaveTo " + target, () -> writeUInt32Now(PROP_SAVE_TO, target.value()));
+
+            // Host saving needs this: the camera refuses to shoot while it believes
+            // the host has no room. The numbers are Canon's sample values ("plenty").
+            commandWhenNotBusy("set host capacity", () -> {
+                final EdsCapacity.ByValue capacity = new EdsCapacity.ByValue();
+                capacity.numberOfFreeClusters = 0x7FFFFFFF;
+                capacity.bytesPerSector = 0x1000;
+                capacity.reset = 1;
+                return CanonFactory.edsdkLibrary().EdsSetCapacity(cameraRef, capacity);
+            });
+            return capture;
+        } catch (Exception e) {
+            endHostCapture(capture);
+            throw e;
+        }
+    }
+
+    /** Leave the camera as takePhoto expects it: SaveTo restored, live view back for whoever watches. */
+    private void endHostCapture(final HostCapture capture) {
+        final List<EdsDirectoryItemRef> unclaimed = new ArrayList<>();
+        synchronized (transferLock) {
+            if (pendingTransfers == capture.transfers) {
+                pendingTransfers = null;
+            }
+            capture.transfers.drainTo(unclaimed);
+        }
+        final boolean usable = sessionOpen && cameraRef != null;
+        if (usable) {
+            for (EdsDirectoryItemRef item : unclaimed) {
+                cancelTransfer(item);
+            }
+        }
+        if (capture.saveToChanged && usable) {
+            final long restoreTo = capture.previousSaveTo != null
+                    ? capture.previousSaveTo
+                    : EdsSaveTo.kEdsSaveTo_Camera.value();
+            try {
+                commandWhenNotBusy("restore SaveTo", () -> writeUInt32Now(PROP_SAVE_TO, restoreTo));
+                logger.info("SaveTo restored to {}", restoreTo);
+            } catch (Exception e) {
+                // takePhoto sets SaveTo itself on every shot, so the card flow recovers anyway.
+                logger.error("Could not restore SaveTo to {}", restoreTo, e);
+            }
+        }
+        if (capture.saveTo == SaveTo.BOTH && capture.shots > 0) {
+            cardDirty = true;
+        }
+        if (capture.liveView != LiveViewMode.KEEP) {
+            liveViewHold = false;
+            if (sessionOpen && liveViewConsumers.get() > 0) {
+                restoreLiveViewAsync();
+            }
+        }
+    }
+
+    /**
+     * Press the shutter, wait for the camera to offer the image, download it.
+     *
+     * @return {@code bytes}, {@code shootMs}, {@code transferMs}
+     */
+    private Map<String, Object> shootToFile(final HostCapture capture, final File file) throws Exception {
+        // Anything still queued belongs to an earlier shot (a second file of a
+        // RAW+JPEG pair); it must not be taken for this one.
+        final List<EdsDirectoryItemRef> stale = new ArrayList<>();
+        capture.transfers.drainTo(stale);
+        for (EdsDirectoryItemRef item : stale) {
+            logger.warn("Discarding an extra file the camera offered for the previous photo "
+                    + "(image quality set to RAW+JPEG?)");
+            cancelTransfer(item);
+        }
+
+        final long shootStarted = System.nanoTime();
+        commandWhenNotBusy("press shutter", () -> {
+            final EdsdkLibrary lib = CanonFactory.edsdkLibrary();
+            final int command = EdsCameraCommand.kEdsCameraCommand_PressShutterButton.value();
+            final int pressed = lib.EdsSendCommand(cameraRef, command,
+                    EdsShutterButton.kEdsCameraCommand_ShutterButton_Completely_NonAF.value());
+            // Always let go, also after a refused press: a held shutter keeps the camera busy.
+            final int released = lib.EdsSendCommand(cameraRef, command,
+                    EdsShutterButton.kEdsCameraCommand_ShutterButton_OFF.value());
+            if (pressed == OK && released != OK) {
+                logger.warn("Releasing the shutter button failed: {}", codeText(released));
+            }
+            return pressed;
+        });
+
+        final EdsDirectoryItemRef item = capture.transfers.poll(TRANSFER_OFFER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        if (item == null) {
+            throw new CameraOpException("NO_TRANSFER", "the camera did not offer the photo for transfer within "
+                    + TRANSFER_OFFER_TIMEOUT_MS / 1000 + " s of the shutter command");
+        }
+        final long shootMs = msSince(shootStarted);
+
+        final long transferStarted = System.nanoTime();
+        final long bytes;
+        try {
+            bytes = submit(() -> CanonSdkStorage.downloadTo(item, file));
+        } catch (Exception e) {
+            final int code = codeOf(e);
+            if (code < 0) {
+                throw e;
+            }
+            failIfError(code, "download to " + file);
+            throw e;
+        }
+        capture.shots++;
+
+        final Map<String, Object> shot = new LinkedHashMap<>();
+        shot.put("shootMs", shootMs);
+        shot.put("transferMs", msSince(transferStarted));
+        shot.put("bytes", bytes);
+        return shot;
+    }
+
+    /**
+     * Run an EDSDK call that returns its result code, reissuing it while the camera
+     * answers {@code EDS_ERR_DEVICE_BUSY}: 100 ms, then 200, … up to 500 ms apart,
+     * for at most {@link #BUSY_RETRY_TIMEOUT_MS}. Canon's remedy for busy is "reissue
+     * after a while"; polling replaces a fixed wait sized for the worst case.
+     */
+    private void commandWhenNotBusy(final String what, final CallableCommand<Integer> call) throws Exception {
+        final int busy = EdsdkError.EDS_ERR_DEVICE_BUSY.value();
+        long waited = 0;
+        long step = BUSY_RETRY_START_MS;
+        while (true) {
+            final int code = submit(call);
+            if (code != busy || waited >= BUSY_RETRY_TIMEOUT_MS) {
+                if (code == OK && waited > 0) {
+                    logger.info("Camera was busy for {} ms before '{}' was accepted", waited, what);
+                }
+                failIfError(code, what);
+                return;
+            }
+            Thread.sleep(step);
+            waited += step;
+            step = Math.min(step + BUSY_RETRY_START_MS, BUSY_RETRY_MAX_STEP_MS);
+        }
+    }
+
+    /** The current SaveTo, or null if the camera will not say. */
+    private Long readSaveTo() {
+        try {
+            final int[] code = new int[1];
+            final long value = submit(() -> {
+                final IntByReference out = new IntByReference();
+                code[0] = CanonFactory.edsdkLibrary().EdsGetPropertyData(cameraRef, PROP_SAVE_TO, 0, 4,
+                        out.getPointer());
+                return Integer.toUnsignedLong(out.getValue());
+            });
+            if (code[0] == OK) {
+                return value;
+            }
+            logger.warn("Could not read SaveTo ({}); it will be restored to Camera", codeText(code[0]));
+        } catch (Exception e) {
+            logger.warn("Could not read SaveTo; it will be restored to Camera", e);
+        }
+        return null;
+    }
+
+    /** Write a UInt32 property; must already be on the EDSDK thread. */
+    private int writeUInt32Now(final int propertyId, final long value) {
+        final IntByReference in = new IntByReference((int) value);
+        return CanonFactory.edsdkLibrary().EdsSetPropertyData(cameraRef, propertyId, 0, 4, in.getPointer());
+    }
+
+    /** The v2 error code for a failure inside a stack. */
+    private static String opCodeOf(final Exception e) {
+        if (e instanceof CameraOpException) {
+            return ((CameraOpException) e).getCode();
+        }
+        final int code = codeOf(e);
+        return code >= 0 ? "EDSDK_" + code : "CAMERA_ERROR";
+    }
+
+    private static long msSince(final long startedNanos) {
+        return (System.nanoTime() - startedNanos) / 1_000_000;
+    }
+
     // --- live view --------------------------------------------------------
 
     @Override
@@ -1409,7 +1809,7 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         synchronized (this) {
             // Invalidates any pending linger-stop so a re-acquire keeps EVF up.
             liveViewGeneration.incrementAndGet();
-            if (liveViewConsumers.incrementAndGet() == 1 && !liveViewRunning) {
+            if (liveViewConsumers.incrementAndGet() == 1 && !liveViewRunning && !liveViewHold) {
                 try {
                     submit(() -> {
                         CanonFactory.liveViewLogic().beginLiveView(cameraRef,

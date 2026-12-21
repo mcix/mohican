@@ -15,7 +15,7 @@ import java.util.concurrent.ExecutionException;
  * must fail loudly rather than silently return nothing.
  */
 public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource,
-        CanonLensControlSource {
+        CanonLensControlSource, CanonHostCaptureSource {
 
     private final CameraDriverRegistry registry;
 
@@ -309,6 +309,28 @@ public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface
     public java.util.Map<String, Object> setFocusPosition(final long position, final Approach approach,
                                                           final double overshoot) throws Exception {
         return lensTarget().setFocusPosition(position, approach, overshoot);
+    }
+
+    // --- photos straight to a file ----------------------------------------
+
+    private CanonHostCaptureSource hostCaptureTarget() {
+        final CanonDriverWrapperInterface driver = target();
+        if (!(driver instanceof CanonHostCaptureSource)) {
+            throw new UnsupportedOperationException("Camera driver " + registry.getActive().getId()
+                    + " cannot save photos straight to a file; use the sdk driver");
+        }
+        return (CanonHostCaptureSource) driver;
+    }
+
+    @Override
+    public java.util.Map<String, Object> takePhotoToFile(final java.io.File file, final LiveViewMode liveView,
+                                                         final SaveTo saveTo) throws Exception {
+        return hostCaptureTarget().takePhotoToFile(file, liveView, saveTo);
+    }
+
+    @Override
+    public java.util.Map<String, Object> captureStack(final StackRequest request) throws Exception {
+        return hostCaptureTarget().captureStack(request);
     }
 
     @Override

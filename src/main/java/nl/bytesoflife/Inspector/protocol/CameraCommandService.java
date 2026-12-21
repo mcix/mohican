@@ -6,6 +6,7 @@ import nl.bytesoflife.inspector.CanonDriver;
 import nl.bytesoflife.inspector.CanonDriverWrapperInterface;
 import nl.bytesoflife.inspector.CanonAutoFocusSource;
 import nl.bytesoflife.inspector.CameraOpException;
+import nl.bytesoflife.inspector.CanonHostCaptureSource;
 import nl.bytesoflife.inspector.CanonLensControlSource;
 import nl.bytesoflife.inspector.FocusMotion;
 import nl.bytesoflife.inspector.DelegatingCanonDriverWrapper;
@@ -13,6 +14,9 @@ import nl.bytesoflife.inspector.CanonLiveViewSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -272,6 +276,55 @@ public class CameraCommandService {
                         lens().setFocusPosition(position, approach, overshoot));
             }
 
+            // --- photos straight to a file on this machine ---
+            case "takePhotoToFile": {
+                final File file = absoluteFile(c, "path");
+                if (file.isDirectory()) {
+                    throw new IllegalArgumentException("'path' is a folder, not a file: " + file);
+                }
+                final CanonHostCaptureSource.LiveViewMode liveView = liveViewMode(c);
+                if (liveView == CanonHostCaptureSource.LiveViewMode.MOVE) {
+                    throw new IllegalArgumentException("'liveView' must be off or keep for a single photo");
+                }
+                final CanonHostCaptureSource.SaveTo saveTo = saveTo(c);
+                final CanonHostCaptureSource target = hostCapture();
+                createFolder(file.getParentFile());
+                return CameraResult.ok(id, op, activeDriverId(), target.takePhotoToFile(file, liveView, saveTo));
+            }
+
+            case "captureStack": {
+                final List<Long> positions = requireFocusPositions(c, "positions");
+                final File folder = absoluteFile(c, "folder");
+                final String prefixArg = c.getString("prefix");
+                final String prefix = prefixArg == null ? DEFAULT_STACK_PREFIX : prefixArg;
+                if (!prefix.matches("[^\\\\/:*?\"<>|]*") || prefix.contains("..")) {
+                    throw new IllegalArgumentException("'prefix' must be a plain file name prefix, got: " + prefix);
+                }
+                final String approachArg = c.getString("approach");
+                final CanonLensControlSource.Approach approach = approachArg == null
+                        ? CanonLensControlSource.Approach.FAR
+                        : CanonLensControlSource.Approach.fromId(approachArg);
+                if (approach == null) {
+                    throw new IllegalArgumentException("'approach' must be far, near or none, got: " + approachArg);
+                }
+                final double overshoot = optionalNonNegative(c, "overshoot", FocusMotion.DEFAULT_OVERSHOOT);
+                final double settleMs = optionalNonNegative(c, "settleMs", 0);
+                if (settleMs > MAX_STACK_SETTLE_MS) {
+                    throw new IllegalArgumentException("'settleMs' must be at most " + MAX_STACK_SETTLE_MS);
+                }
+                final CanonHostCaptureSource.LiveViewMode liveView = liveViewMode(c);
+                final CanonHostCaptureSource.SaveTo saveTo = saveTo(c);
+                final List<File> files = new ArrayList<>();
+                for (int i = 0; i < positions.size(); i++) {
+                    files.add(new File(folder, stackFileName(prefix, i)));
+                }
+                final CanonHostCaptureSource target = hostCapture();
+                createFolder(folder);
+                return CameraResult.ok(id, op, activeDriverId(), target.captureStack(
+                        new CanonHostCaptureSource.StackRequest(positions, files, approach, overshoot,
+                                Math.round(settleMs), liveView, saveTo)));
+            }
+
             // --- live view ---
             case "liveViewStatus":
                 return CameraResult.ok(id, op, activeDriverId(), liveViewStatus());
@@ -343,6 +396,106 @@ public class CameraCommandService {
         return (CanonLensControlSource) driver;
     }
 
+    static final String DEFAULT_STACK_PREFIX = "frame_";
+    static final int MAX_STACK_PHOTOS = 200;
+    static final long MAX_STACK_SETTLE_MS = 10_000;
+
+    /** {@code <prefix>NN.jpg}, numbered from 01 in shooting order. */
+    static String stackFileName(final String prefix, final int index) {
+        return String.format("%s%02d.jpg", prefix, index + 1);
+    }
+
+    /**
+     * The driver for the ops that save straight to a file; like {@link #lens()},
+     * the delegating wrapper answers UNSUPPORTED for a driver that cannot (jni).
+     */
+    private CanonHostCaptureSource hostCapture() {
+        if (!(driver instanceof CanonHostCaptureSource)) {
+            throw new UnsupportedOperationException("The active driver cannot save photos straight to a file");
+        }
+        final CanonDriverWrapperInterface concrete = concreteDriver();
+        if (concrete != null && !(concrete instanceof CanonHostCaptureSource)) {
+            // Before any folder is created for a driver that cannot fill it.
+            throw new UnsupportedOperationException("Camera driver " + activeDriverId()
+                    + " cannot save photos straight to a file; use the sdk driver");
+        }
+        return (CanonHostCaptureSource) driver;
+    }
+
+    private CanonDriverWrapperInterface concreteDriver() {
+        return driver instanceof DelegatingCanonDriverWrapper
+                ? ((DelegatingCanonDriverWrapper) driver).activeDriverOrNull()
+                : driver;
+    }
+
+    /** A path on this machine. Relative paths are refused: they would depend on where mohican was started. */
+    private static File absoluteFile(final CameraCommand c, final String name) {
+        final File file = new File(c.requireString(name).trim());
+        if (!file.isAbsolute()) {
+            throw new IllegalArgumentException("'" + name + "' must be an absolute path on the machine running mohican, got: "
+                    + file.getPath());
+        }
+        return file;
+    }
+
+    private static void createFolder(final File folder) {
+        if (folder == null) {
+            return;
+        }
+        try {
+            Files.createDirectories(folder.toPath());
+        } catch (IOException | RuntimeException e) {
+            throw new CameraOpException("BAD_PATH", "Cannot create folder " + folder + ": " + e);
+        }
+    }
+
+    private static CanonHostCaptureSource.LiveViewMode liveViewMode(final CameraCommand c) {
+        final String arg = c.getString("liveView");
+        if (arg == null) {
+            return CanonHostCaptureSource.LiveViewMode.OFF;
+        }
+        final CanonHostCaptureSource.LiveViewMode mode = CanonHostCaptureSource.LiveViewMode.fromId(arg);
+        if (mode == null) {
+            throw new IllegalArgumentException("'liveView' must be off, move or keep, got: " + arg);
+        }
+        return mode;
+    }
+
+    private static CanonHostCaptureSource.SaveTo saveTo(final CameraCommand c) {
+        final String arg = c.getString("saveTo");
+        if (arg == null) {
+            return CanonHostCaptureSource.SaveTo.HOST;
+        }
+        final CanonHostCaptureSource.SaveTo saveTo = CanonHostCaptureSource.SaveTo.fromId(arg);
+        if (saveTo == null) {
+            throw new IllegalArgumentException("'saveTo' must be host or both, got: " + arg);
+        }
+        return saveTo;
+    }
+
+    /** A non-empty JSON array of focus positions. */
+    static List<Long> requireFocusPositions(final CameraCommand c, final String name) {
+        final Object raw = c.getArgs().get(name);
+        if (!(raw instanceof List) || ((List<?>) raw).isEmpty()) {
+            throw new IllegalArgumentException("'" + c.getOp() + "' requires '" + name
+                    + "': a non-empty array of focus positions");
+        }
+        final List<?> list = (List<?>) raw;
+        if (list.size() > MAX_STACK_PHOTOS) {
+            throw new IllegalArgumentException("'" + name + "' holds " + list.size() + " positions; at most "
+                    + MAX_STACK_PHOTOS);
+        }
+        final List<Long> positions = new ArrayList<>();
+        for (int i = 0; i < list.size(); i++) {
+            final Object item = list.get(i);
+            if (item == null) {
+                throw new IllegalArgumentException("'" + name + "[" + i + "]' must be a number");
+            }
+            positions.add(toUnsignedInt32(item, name + "[" + i + "]"));
+        }
+        return positions;
+    }
+
     /**
      * An unsigned 32-bit argument (a focus position). JSON numbers above
      * {@code Integer.MAX_VALUE} arrive as Long or Double, so go through Number and
@@ -353,6 +506,10 @@ public class CameraCommandService {
         if (raw == null) {
             throw new IllegalArgumentException("'" + c.getOp() + "' requires numeric argument '" + name + "'");
         }
+        return toUnsignedInt32(raw, name);
+    }
+
+    private static long toUnsignedInt32(final Object raw, final String name) {
         final long value;
         if (raw instanceof Integer || raw instanceof Long || raw instanceof Short || raw instanceof Byte) {
             value = ((Number) raw).longValue();
@@ -445,12 +602,10 @@ public class CameraCommandService {
         // Ask the *concrete* driver: the injected bean is a delegate that
         // implements every capability interface unconditionally, so testing it
         // would report every capability as available on every driver.
-        final CanonDriverWrapperInterface concrete =
-                driver instanceof DelegatingCanonDriverWrapper
-                        ? ((DelegatingCanonDriverWrapper) driver).activeDriverOrNull()
-                        : driver;
+        final CanonDriverWrapperInterface concrete = concreteDriver();
         data.put("autoFocusSupported", supported && concrete instanceof CanonAutoFocusSource);
         data.put("lensControlSupported", active != null && concrete instanceof CanonLensControlSource);
+        data.put("hostCaptureSupported", active != null && concrete instanceof CanonHostCaptureSource);
         // Live view is consumed over HTTP, not this protocol — a JSON channel
         // cannot carry 15fps of JPEG without wrecking the WebSocket.
         data.put("liveViewMjpeg", "/api/camera/liveview.mjpg");

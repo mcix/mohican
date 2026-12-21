@@ -22,7 +22,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource,
-        CanonLensControlSource {
+        CanonLensControlSource, CanonHostCaptureSource {
 
     private static final Logger logger = LoggerFactory.getLogger(SimulatedCanonDriverWrapper.class);
 
@@ -455,6 +455,103 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         simFocusPosition = to;
         move.put("position", to);
         return move;
+    }
+
+    // --- simulated photos straight to a file -----------------------------
+    // Real JPEG files, so a page that fuses a stack can be driven with no camera.
+    // Each one is labelled with its focus position and file name.
+
+    @Override
+    public synchronized java.util.Map<String, Object> takePhotoToFile(final java.io.File file,
+                                                                      final LiveViewMode liveView,
+                                                                      final SaveTo saveTo) throws IOException {
+        requireSimSession();
+        final long started = System.nanoTime();
+        final long bytes = writeSimPhoto(file);
+        photoCounter++;
+        logger.info("Simulated photo to file {} ({} bytes)", file, bytes);
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("file", file.getPath());
+        result.put("bytes", bytes);
+        result.put("shootMs", 0L);
+        result.put("transferMs", (System.nanoTime() - started) / 1_000_000);
+        return result;
+    }
+
+    @Override
+    public synchronized java.util.Map<String, Object> captureStack(final StackRequest request) {
+        requireSimSession();
+        final long started = System.nanoTime();
+        final int count = request.positions.size();
+        final java.util.List<java.util.Map<String, Object>> files = new java.util.ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            final long position = request.positions.get(i);
+            final java.io.File file = request.files.get(i);
+            try {
+                final long focusStarted = System.nanoTime();
+                final java.util.Map<String, Object> moved = setFocusPosition(position,
+                        i == 0 ? request.approach : Approach.NONE, request.overshoot);
+                if (request.settleMs > 0) {
+                    Thread.sleep(request.settleMs);
+                }
+                final long focusMs = (System.nanoTime() - focusStarted) / 1_000_000;
+                final long transferStarted = System.nanoTime();
+                final long bytes = writeSimPhoto(file);
+                photoCounter++;
+                final java.util.Map<String, Object> entry = new java.util.LinkedHashMap<>();
+                entry.put("file", file.getPath());
+                entry.put("position", position);
+                entry.put("reachedPosition", moved.get("position"));
+                entry.put("focusMs", focusMs);
+                entry.put("shootMs", 0L);
+                entry.put("transferMs", (System.nanoTime() - transferStarted) / 1_000_000);
+                entry.put("bytes", bytes);
+                files.add(entry);
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new CameraOpException(e instanceof CameraOpException
+                        ? ((CameraOpException) e).getCode() : "CAMERA_ERROR",
+                        "photo " + (i + 1) + " of " + count + " (position " + position + "): " + e.getMessage());
+            }
+        }
+        final long totalMs = (System.nanoTime() - started) / 1_000_000;
+        logger.info("Simulated stack of {} photos in {} ms", count, totalMs);
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("files", files);
+        result.put("totalMs", totalMs);
+        return result;
+    }
+
+    private long writeSimPhoto(final java.io.File file) throws IOException {
+        if (file.isDirectory()) {
+            // ImageIO would delete an empty folder and write the file in its place.
+            throw new IOException(file + " is a folder");
+        }
+        final BufferedImage image = new BufferedImage(1200, 800, BufferedImage.TYPE_INT_RGB);
+        final Graphics2D g = image.createGraphics();
+        try {
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g.setColor(new Color(24, 32, 40));
+            g.fillRect(0, 0, 1200, 800);
+            // A band whose place follows the focus position, so frames of a stack differ.
+            final int y = (int) (700.0 * simFocusPosition / MAX_FOCUS_POSITION);
+            g.setColor(new Color(80, 200, 120));
+            g.fillRect(0, y, 1200, 100);
+            g.setColor(Color.WHITE);
+            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 40));
+            g.drawString("SIMULATED PHOTO", 40, 80);
+            g.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 28));
+            g.drawString("focus " + simFocusPosition, 40, 130);
+            g.drawString(file.getName(), 40, 170);
+        } finally {
+            g.dispose();
+        }
+        if (!ImageIO.write(image, "jpeg", file)) {
+            throw new IOException("No JPEG writer available");
+        }
+        return file.length();
     }
 
     private void requireSimSession() {

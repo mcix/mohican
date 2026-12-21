@@ -6,7 +6,10 @@ import org.blackdread.camerabinding.jna.EdsDirectoryItemInfo;
 import org.blackdread.camerabinding.jna.EdsdkLibrary.EdsBaseRef;
 import org.blackdread.camerabinding.jna.EdsdkLibrary.EdsCameraRef;
 import org.blackdread.camerabinding.jna.EdsdkLibrary.EdsDirectoryItemRef;
+import org.blackdread.camerabinding.jna.EdsdkLibrary.EdsStreamRef;
 import org.blackdread.camerabinding.jna.EdsdkLibrary.EdsVolumeRef;
+import org.blackdread.cameraframework.api.constant.EdsAccess;
+import org.blackdread.cameraframework.api.constant.EdsFileCreateDisposition;
 import org.blackdread.cameraframework.api.constant.EdsdkError;
 import org.blackdread.cameraframework.api.helper.factory.CanonFactory;
 import org.blackdread.cameraframework.util.ReleaseUtil;
@@ -15,6 +18,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
@@ -81,6 +85,62 @@ final class CanonSdkStorage {
                 throw error.getException();
             }
         });
+    }
+
+    // --- transfers offered by the camera -----------------------------------
+
+    /**
+     * Download an item the camera offered for transfer (a SaveTo Host shot) into
+     * {@code destination}, replacing it, and tell the camera the transfer is done.
+     * The item ref is released either way; on failure the transfer is cancelled so
+     * the camera does not keep waiting for it.
+     *
+     * @return the number of bytes
+     */
+    static long downloadTo(final EdsDirectoryItemRef item, final File destination) {
+        boolean completed = false;
+        try {
+            final EdsDirectoryItemInfo info = CanonFactory.fileLogic().getDirectoryItemInfo(item);
+            final EdsStreamRef.ByReference stream = new EdsStreamRef.ByReference();
+            try {
+                // The same call and path encoding canon-sdk-java's own download uses.
+                check(CanonFactory.edsdkLibrary().EdsCreateFileStream(
+                        Native.toByteArray(destination.getAbsolutePath(), StandardCharsets.UTF_8.name()),
+                        EdsFileCreateDisposition.kEdsFileCreateDisposition_CreateAlways.value(),
+                        EdsAccess.kEdsAccess_ReadWrite.value(), stream));
+                check(CanonFactory.edsdkLibrary().EdsDownload(item, info.size, stream.getValue()));
+                check(CanonFactory.edsdkLibrary().EdsDownloadComplete(item));
+                completed = true;
+                return info.size;
+            } finally {
+                // Releasing the stream is what closes the file.
+                ReleaseUtil.release(stream);
+            }
+        } finally {
+            if (!completed) {
+                final int cancelled = CanonFactory.edsdkLibrary().EdsDownloadCancel(item);
+                logger.warn("Transfer to {} failed; cancelled it on the camera (result 0x{})", destination,
+                        Integer.toHexString(cancelled));
+            }
+            ReleaseUtil.release(item);
+        }
+    }
+
+    /** Refuse a transfer nobody is waiting for, so the camera is not left holding it. */
+    static void cancelTransfer(final EdsDirectoryItemRef item) {
+        try {
+            final int cancelled = CanonFactory.edsdkLibrary().EdsDownloadCancel(item);
+            logger.info("Cancelled an unexpected transfer request (result 0x{})", Integer.toHexString(cancelled));
+        } finally {
+            ReleaseUtil.release(item);
+        }
+    }
+
+    private static void check(final int code) {
+        final EdsdkError error = toEdsdkError(code);
+        if (error != EdsdkError.EDS_ERR_OK) {
+            throw error.getException();
+        }
     }
 
     // --- tree walking -----------------------------------------------------
