@@ -677,6 +677,11 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
     }
 
     @Override
+    public synchronized java.util.Map<String, Object> sendStatusCommand(final long command, final int param) {
+        return sendCommand(command, param);
+    }
+
+    @Override
     public synchronized java.util.Map<String, Object> sendCommand(final long command, final int param) {
         requireSimSession();
         final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();

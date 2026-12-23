@@ -364,13 +364,17 @@ public class CameraCommandService {
                 if (download != null && !download.equals("during") && !download.equals("after")) {
                     throw new IllegalArgumentException("'download' must be during or after, got: " + download);
                 }
+                final Integer expect = c.getInt("expect");
+                if (expect != null && (expect < 1 || expect > 999)) {
+                    throw new IllegalArgumentException("'expect' must be 1..999, got: " + expect);
+                }
                 final CanonHostCaptureSource.SaveTo saveTo = saveTo(c);
                 final CanonBracketSource target = bracket();
                 createFolder(folder);
                 return CameraResult.ok(id, op, activeDriverId(), target.captureBracket(
                         new CanonBracketSource.BracketRequest(folder, prefix, shots, increment, saveTo,
                                 flag(c, "af"), Math.round(idleMs), Math.round(holdMs),
-                                "after".equals(download), flag(c, "samplePosition"))));
+                                "after".equals(download), flag(c, "samplePosition"), expect)));
             }
 
             // --- raw EDSDK access, for finding out what a camera body allows ---
@@ -396,6 +400,10 @@ public class CameraCommandService {
             case "sendCommand":
                 return CameraResult.ok(id, op, activeDriverId(),
                         bracket().sendCommand(requireCode(c, "command"), (int) optionalCode(c, "param", 0)));
+
+            case "sendStatusCommand":
+                return CameraResult.ok(id, op, activeDriverId(),
+                        bracket().sendStatusCommand(requireCode(c, "command"), (int) optionalCode(c, "param", 0)));
 
             // --- live view ---
             case "liveViewStatus":

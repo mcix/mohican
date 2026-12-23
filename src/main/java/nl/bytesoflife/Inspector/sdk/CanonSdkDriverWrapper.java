@@ -1162,6 +1162,42 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                         Integer.toHexString(enable[0]), codeText(code));
             }
         }
+        for (long[] enable : extraEnables(System.getProperty(EXTRA_ENABLES_PROPERTY))) {
+            final IntByReference data = new IntByReference((int) enable[0]);
+            final int code = CanonFactory.edsdkLibrary().EdsSetPropertyData(
+                    ref, PROP_ENABLE, (int) enable[1], 4, data.getPointer());
+            logger.info("Enable from -D{} for property 0x{}: {}", EXTRA_ENABLES_PROPERTY,
+                    Long.toHexString(enable[0]), code == OK ? "ok" : codeText(code));
+        }
+    }
+
+    /**
+     * JVM property with further enables to write before the session opens, for
+     * properties whose manual section gives the same instruction as the focus
+     * position ones: {@code -Dmohican.camera.enable=0x01000457:0x1234ABCD,...}
+     * (property id, then the inParam the manual prints for it).
+     */
+    static final String EXTRA_ENABLES_PROPERTY = "mohican.camera.enable";
+
+    /** {@code {propertyId, inParam}} pairs; a malformed entry is logged and skipped. */
+    static List<long[]> extraEnables(final String value) {
+        final List<long[]> out = new ArrayList<>();
+        if (value == null || value.trim().isEmpty()) {
+            return out;
+        }
+        for (String entry : value.split(",")) {
+            final String[] parts = entry.trim().split(":");
+            try {
+                if (parts.length != 2) {
+                    throw new NumberFormatException();
+                }
+                out.add(new long[]{Long.decode(parts[0].trim()), Long.decode(parts[1].trim())});
+            } catch (NumberFormatException e) {
+                logger.warn("Ignoring '{}' in -D{}: expected <property id>:<inParam>", entry,
+                        EXTRA_ENABLES_PROPERTY);
+            }
+        }
+        return out;
     }
 
     private static String propertyName(final int propertyId) {
@@ -1961,6 +1997,20 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
     }
 
     @Override
+    public Map<String, Object> sendStatusCommand(final long command, final int param) throws Exception {
+        requireSessionForLens();
+        final int code = submit(() -> CanonFactory.edsdkLibrary()
+                .EdsSendStatusCommand(cameraRef, (int) command, param));
+        final String what = String.format("status command 0x%08X param 0x%08X", command, param);
+        logger.info("Send {}: {}", what, code == OK ? "ok" : codeText(code));
+        failIfError(code, what);
+        final Map<String, Object> result = new LinkedHashMap<>();
+        result.put("command", String.format("0x%08X", command));
+        result.put("param", param);
+        return result;
+    }
+
+    @Override
     public Map<String, Object> getFocusStacking() throws Exception {
         requireSessionForLens();
         final RawProperty raw = readRaw(PROP_FOCUS_SHIFT_SETTING, 0);
@@ -2069,7 +2119,7 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
             result.put("setting", CanonBracketSource.decodeFocusStacking(active));
             result.put("settingWritten", settingWritten);
         }
-        final Integer expectedBoxed = active == null ? null
+        final Integer expectedBoxed = active == null ? request.expect
                 : (Integer) CanonBracketSource.decodeFocusStacking(active).get("shootingNumber");
         final int expected = expectedBoxed == null ? -1 : expectedBoxed;
         result.put("shots", expectedBoxed);

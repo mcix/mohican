@@ -57,6 +57,9 @@ public interface CanonBracketSource {
     /** Raw {@code EdsSendCommand}. */
     Map<String, Object> sendCommand(long command, int param) throws Exception;
 
+    /** Raw {@code EdsSendStatusCommand} (UI lock and unlock). */
+    Map<String, Object> sendStatusCommand(long command, int param) throws Exception;
+
     /** One {@code captureBracket}. */
     final class BracketRequest {
         public final File folder;
@@ -76,11 +79,13 @@ public interface CanonBracketSource {
         public final boolean downloadAfter;
         /** Poll the focus position while the bracket runs. */
         public final boolean samplePosition;
+        /** Frames to wait for when the camera's setting cannot be read, or null. */
+        public final Integer expect;
 
         public BracketRequest(final File folder, final String prefix, final Integer shots, final Integer increment,
                               final CanonHostCaptureSource.SaveTo saveTo, final boolean autoFocus,
                               final long idleMs, final long holdMs, final boolean downloadAfter,
-                              final boolean samplePosition) {
+                              final boolean samplePosition, final Integer expect) {
             this.folder = folder;
             this.prefix = prefix;
             this.shots = shots;
@@ -91,6 +96,7 @@ public interface CanonBracketSource {
             this.holdMs = holdMs;
             this.downloadAfter = downloadAfter;
             this.samplePosition = samplePosition;
+            this.expect = expect;
         }
 
         /** {@code <prefix>NN.jpg}, numbered from 01 in the order the camera offered the frames. */

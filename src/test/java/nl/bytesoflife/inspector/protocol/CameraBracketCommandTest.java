@@ -169,6 +169,7 @@ class CameraBracketCommandTest {
         assertEquals("BAD_REQUEST", run("captureBracket", "folder", folder, "download", "later").getErrorCode());
         assertEquals("BAD_REQUEST", run("captureBracket", "folder", folder, "idleMs", 10).getErrorCode());
         assertEquals("BAD_REQUEST", run("captureBracket", "folder", folder, "holdMs", 60000).getErrorCode());
+        assertEquals("BAD_REQUEST", run("captureBracket", "folder", folder, "expect", 0).getErrorCode());
         assertFalse(temp.resolve("bad").toFile().exists());
     }
 
@@ -199,6 +200,7 @@ class CameraBracketCommandTest {
         assertEquals("BAD_REQUEST", run("setProperty", "id", 1, "hex", "abc").getErrorCode());
         assertTrue(run("sendCommand", "command", "0x00000103", "param", 1).isOk());
         assertEquals("BAD_REQUEST", run("sendCommand").getErrorCode());
+        assertTrue(run("sendStatusCommand", "command", 0).isOk());
     }
 
     @Test

@@ -248,6 +248,7 @@ series, and every frame is downloaded straight into a folder (SaveTo Host, as
 | `idleMs` | `3000` | the bracket is taken as over when no new frame came for this long (500-60000) |
 | `holdMs` | `0` | how long the shutter button stays pressed |
 | `samplePosition` | `false` | poll the focus position about every 40 ms while the bracket runs |
+| `expect` | none | frames to wait for when the camera's setting cannot be read (as on the R8 so far); without it the bracket ends on `idleMs` alone |
 
 Before the shot the setting is merged with: bracketing on, depth compositing off, and
 `shots`/`increment` if given. If that changes anything it is written, and **written back as
@@ -285,6 +286,13 @@ EDSDK with no checks; ids and values are JSON numbers or hex strings (`"0x010004
 | `getProperty` | `id`, `param?` (0) | `dataType`, `size`, `hex`, `values` (unsigned 32-bit words, when the size is a multiple of 4), `text` (strings) |
 | `setProperty` | `id`, `param?`, and `value` (one UInt32) or `hex` (the exact bytes) | `size`, `hex` as written |
 | `sendCommand` | `command`, `param?` | `EdsSendCommand(command, param)` |
+| `sendStatusCommand` | `command`, `param?` | `EdsSendStatusCommand(command, param)`: 0 = UI lock, 1 = UI unlock |
+
+Some properties answer `EDS_ERR_PROTECTION_VIOLATION` until they are enabled before the
+session opens; Canon's manual prints the instruction per property (the focus position
+ones are built in). Further ones can be given at start-up, as the manual prints them:
+`-Dmohican.camera.enable=<property id>:<inParam>[,...]`. Each is logged with its result
+when the session opens.
 
 A refusal fails with `EDSDK_<n>` and the error's name in the message. `sendCommand` can
 press the shutter button; a press must be followed by the release (`param` 0).

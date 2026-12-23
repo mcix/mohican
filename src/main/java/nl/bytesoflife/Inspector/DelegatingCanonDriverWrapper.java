@@ -385,6 +385,11 @@ public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface
     }
 
     @Override
+    public java.util.Map<String, Object> sendStatusCommand(final long command, final int param) throws Exception {
+        return bracketTarget().sendStatusCommand(command, param);
+    }
+
+    @Override
     public byte[] nextLiveViewFrame() {
         try {
             return liveViewTarget().nextLiveViewFrame();
