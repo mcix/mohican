@@ -2,6 +2,7 @@ package nl.bytesoflife.inspector.protocol;
 
 import nl.bytesoflife.inspector.CameraDriver;
 import nl.bytesoflife.inspector.CameraDriverRegistry;
+import nl.bytesoflife.inspector.CanonBracketSource;
 import nl.bytesoflife.inspector.CanonDriver;
 import nl.bytesoflife.inspector.CanonDriverWrapperInterface;
 import nl.bytesoflife.inspector.CanonAutoFocusSource;
@@ -225,7 +226,25 @@ public class CameraCommandService {
                 return CameraResult.ok(id, op, activeDriverId(), setSetting(setting, value));
             }
 
+            case "getFocusStacking":
+                return CameraResult.ok(id, op, activeDriverId(), bracket().getFocusStacking());
+
             case "setFocusStacking": {
+                if (flag(c, "merge")) {
+                    // Read the camera's setting, change only the fields given, write it back.
+                    final Map<String, Integer> changes = new LinkedHashMap<>();
+                    for (String field : CanonBracketSource.FOCUS_STACKING_FIELDS) {
+                        final Integer value = c.getInt(field);
+                        if (value != null) {
+                            changes.put(field, value);
+                        }
+                    }
+                    final Integer reserved = c.getInt("reserved");
+                    if (reserved != null && !changes.containsKey("flashInterval")) {
+                        changes.put("flashInterval", reserved);
+                    }
+                    return CameraResult.ok(id, op, activeDriverId(), bracket().setFocusStacking(changes));
+                }
                 final CanonDriver.EdsFocusShiftSet set = new CanonDriver.EdsFocusShiftSet();
                 set.setAll(
                         // version 3 is required for the camera to composite the
@@ -296,11 +315,7 @@ public class CameraCommandService {
             case "captureStack": {
                 final List<Long> positions = requireFocusPositions(c, "positions");
                 final File folder = absoluteFile(c, "folder");
-                final String prefixArg = c.getString("prefix");
-                final String prefix = prefixArg == null ? DEFAULT_STACK_PREFIX : prefixArg;
-                if (!prefix.matches("[^\\\\/:*?\"<>|]*") || prefix.contains("..")) {
-                    throw new IllegalArgumentException("'prefix' must be a plain file name prefix, got: " + prefix);
-                }
+                final String prefix = filePrefix(c);
                 final String approachArg = c.getString("approach");
                 final CanonLensControlSource.Approach approach = approachArg == null
                         ? CanonLensControlSource.Approach.FAR
@@ -325,6 +340,62 @@ public class CameraCommandService {
                         new CanonHostCaptureSource.StackRequest(positions, files, approach, overshoot,
                                 Math.round(settleMs), liveView, saveTo)));
             }
+
+            case "captureBracket": {
+                final File folder = absoluteFile(c, "folder");
+                final String prefix = filePrefix(c);
+                final Integer shots = c.getInt("shots");
+                if (shots != null && (shots < 2 || shots > 999)) {
+                    throw new IllegalArgumentException("'shots' must be 2..999, got: " + shots);
+                }
+                final Integer increment = c.getInt("increment");
+                if (increment != null && (increment < 1 || increment > 10)) {
+                    throw new IllegalArgumentException("'increment' must be 1..10, got: " + increment);
+                }
+                final double idleMs = optionalNonNegative(c, "idleMs", DEFAULT_BRACKET_IDLE_MS);
+                if (idleMs < 500 || idleMs > 60_000) {
+                    throw new IllegalArgumentException("'idleMs' must be 500..60000, got: " + idleMs);
+                }
+                final double holdMs = optionalNonNegative(c, "holdMs", 0);
+                if (holdMs > 10_000) {
+                    throw new IllegalArgumentException("'holdMs' must be at most 10000");
+                }
+                final String download = c.getString("download");
+                if (download != null && !download.equals("during") && !download.equals("after")) {
+                    throw new IllegalArgumentException("'download' must be during or after, got: " + download);
+                }
+                final CanonHostCaptureSource.SaveTo saveTo = saveTo(c);
+                final CanonBracketSource target = bracket();
+                createFolder(folder);
+                return CameraResult.ok(id, op, activeDriverId(), target.captureBracket(
+                        new CanonBracketSource.BracketRequest(folder, prefix, shots, increment, saveTo,
+                                flag(c, "af"), Math.round(idleMs), Math.round(holdMs),
+                                "after".equals(download), flag(c, "samplePosition"))));
+            }
+
+            // --- raw EDSDK access, for finding out what a camera body allows ---
+            case "getProperty":
+                return CameraResult.ok(id, op, activeDriverId(),
+                        bracket().getProperty(requireCode(c, "id"), (int) optionalCode(c, "param", 0)));
+
+            case "setProperty": {
+                final long property = requireCode(c, "id");
+                final int param = (int) optionalCode(c, "param", 0);
+                final String hex = c.getString("hex");
+                final byte[] data;
+                if (hex != null) {
+                    data = bytesOfHex(hex);
+                } else {
+                    final long value = requireCode(c, "value");
+                    data = java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                            .putInt((int) value).array();
+                }
+                return CameraResult.ok(id, op, activeDriverId(), bracket().setProperty(property, param, data));
+            }
+
+            case "sendCommand":
+                return CameraResult.ok(id, op, activeDriverId(),
+                        bracket().sendCommand(requireCode(c, "command"), (int) optionalCode(c, "param", 0)));
 
             // --- live view ---
             case "liveViewStatus":
@@ -396,6 +467,86 @@ public class CameraCommandService {
             throw new UnsupportedOperationException("The active driver cannot record or set the focus position");
         }
         return (CanonLensControlSource) driver;
+    }
+
+    static final long DEFAULT_BRACKET_IDLE_MS = 3000;
+
+    /**
+     * The driver for the camera's own focus bracketing and the raw property ops;
+     * the delegating wrapper answers UNSUPPORTED for a driver that cannot (jni).
+     */
+    private CanonBracketSource bracket() {
+        if (!(driver instanceof CanonBracketSource)) {
+            throw new UnsupportedOperationException("The active driver cannot run the camera's focus bracketing");
+        }
+        final CanonDriverWrapperInterface concrete = concreteDriver();
+        if (concrete != null && !(concrete instanceof CanonBracketSource)) {
+            throw new UnsupportedOperationException("Camera driver " + activeDriverId()
+                    + " cannot run the camera's focus bracketing; use the sdk driver");
+        }
+        return (CanonBracketSource) driver;
+    }
+
+    /** The file name prefix of a numbered series: {@code prefix}, default {@code frame_}. */
+    private static String filePrefix(final CameraCommand c) {
+        final String prefixArg = c.getString("prefix");
+        final String prefix = prefixArg == null ? DEFAULT_STACK_PREFIX : prefixArg;
+        if (!prefix.matches("[^\\\\/:*?\"<>|]*") || prefix.contains("..")) {
+            throw new IllegalArgumentException("'prefix' must be a plain file name prefix, got: " + prefix);
+        }
+        return prefix;
+    }
+
+    /** True for JSON {@code true} or the string "true". */
+    private static boolean flag(final CameraCommand c, final String name) {
+        final Object raw = c.getArgs().get(name);
+        return raw != null && (Boolean.TRUE.equals(raw) || "true".equalsIgnoreCase(String.valueOf(raw).trim()));
+    }
+
+    /**
+     * An EDSDK id or 32-bit value: a JSON number, or a string such as
+     * {@code "0x01000457"} (JSON has no hex literals, and the manual lists ids in hex).
+     */
+    static long requireCode(final CameraCommand c, final String name) {
+        final Object raw = c.getArgs().get(name);
+        if (raw == null) {
+            throw new IllegalArgumentException("'" + c.getOp() + "' requires argument '" + name + "'");
+        }
+        final long value;
+        try {
+            if (raw instanceof Number) {
+                final double d = ((Number) raw).doubleValue();
+                if (d != Math.rint(d)) {
+                    throw new NumberFormatException();
+                }
+                value = (long) d;
+            } else {
+                value = Long.decode(String.valueOf(raw).trim());
+            }
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("'" + name + "' must be a whole number or a hex string like "
+                    + "\"0x01000457\", got: " + raw);
+        }
+        if (value < Integer.MIN_VALUE || value > 0xFFFFFFFFL) {
+            throw new IllegalArgumentException("'" + name + "' must fit in 32 bits, got: " + raw);
+        }
+        return value & 0xFFFFFFFFL;
+    }
+
+    private static long optionalCode(final CameraCommand c, final String name, final long fallback) {
+        return c.getArgs().get(name) == null ? fallback : requireCode(c, name);
+    }
+
+    static byte[] bytesOfHex(final String hex) {
+        final String clean = hex.replaceAll("[\\s:]", "");
+        if (clean.isEmpty() || clean.length() % 2 != 0 || !clean.matches("[0-9a-fA-F]+")) {
+            throw new IllegalArgumentException("'hex' must be an even number of hex digits, got: " + hex);
+        }
+        final byte[] out = new byte[clean.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(clean.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
     }
 
     static final String DEFAULT_STACK_PREFIX = "frame_";

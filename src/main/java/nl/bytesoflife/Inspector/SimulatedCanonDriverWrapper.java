@@ -22,7 +22,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource,
-        CanonLensControlSource, CanonHostCaptureSource, CanonTemperatureSource {
+        CanonLensControlSource, CanonHostCaptureSource, CanonTemperatureSource, CanonBracketSource {
 
     private static final Logger logger = LoggerFactory.getLogger(SimulatedCanonDriverWrapper.class);
 
@@ -529,6 +529,159 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
         result.put("files", files);
         result.put("totalMs", totalMs);
+        return result;
+    }
+
+    // --- simulated focus bracketing ---------------------------------------
+    // The setting is a real 32-byte EdsFocusShiftSet, so reading, merging and
+    // writing it run the same code as on a camera. A bracket steps the simulated
+    // lens towards far by SIM_BRACKET_STEP per increment.
+
+    /** Focus units the simulated lens moves per frame at increment 1. */
+    static final long SIM_BRACKET_STEP = 100_000L;
+
+    private byte[] simFocusStacking = CanonBracketSource.applyFocusStacking(new byte[32], simStackingDefaults());
+
+    private static java.util.Map<String, Integer> simStackingDefaults() {
+        final java.util.Map<String, Integer> defaults = new java.util.LinkedHashMap<>();
+        defaults.put("version", 3);
+        defaults.put("shootingNumber", 10);
+        defaults.put("stepWidth", 1);
+        return defaults;
+    }
+
+    private java.util.Map<String, Object> simStackingResult() {
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("size", simFocusStacking.length);
+        result.put("dataType", 14);
+        result.put("hex", CanonBracketSource.hex(simFocusStacking));
+        result.putAll(CanonBracketSource.decodeFocusStacking(simFocusStacking));
+        return result;
+    }
+
+    @Override
+    public synchronized java.util.Map<String, Object> getFocusStacking() {
+        requireSimSession();
+        return simStackingResult();
+    }
+
+    @Override
+    public synchronized java.util.Map<String, Object> setFocusStacking(final java.util.Map<String, Integer> changes) {
+        requireSimSession();
+        final byte[] before = simFocusStacking;
+        simFocusStacking = CanonBracketSource.applyFocusStacking(before, changes);
+        final java.util.Map<String, Object> result = simStackingResult();
+        result.put("previousHex", CanonBracketSource.hex(before));
+        result.put("writtenHex", CanonBracketSource.hex(simFocusStacking));
+        return result;
+    }
+
+    @Override
+    public synchronized java.util.Map<String, Object> captureBracket(final BracketRequest request) {
+        requireSimSession();
+        final long started = System.nanoTime();
+        final byte[] previous = simFocusStacking;
+        final byte[] active = CanonBracketSource.applyFocusStacking(previous, request.settingChanges());
+        final java.util.Map<String, Object> setting = CanonBracketSource.decodeFocusStacking(active);
+        final int shots = (Integer) setting.get("shootingNumber");
+        final int increment = (Integer) setting.get("stepWidth");
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("setting", setting);
+        result.put("settingWritten", !java.util.Arrays.equals(active, previous));
+        result.put("shots", shots);
+        result.put("positionBefore", simFocusPosition);
+        result.put("pressMs", 0L);
+        final java.util.List<java.util.Map<String, Object>> frames = new java.util.ArrayList<>();
+        for (int i = 0; i < shots; i++) {
+            final java.io.File file = request.file(i);
+            try {
+                if (i > 0) {
+                    simFocusPosition = Math.min(SIM_FAR, simFocusPosition + increment * SIM_BRACKET_STEP);
+                }
+                final long transferStarted = System.nanoTime();
+                final long bytes = writeSimPhoto(file);
+                photoCounter++;
+                final java.util.Map<String, Object> frame = new java.util.LinkedHashMap<>();
+                frame.put("file", file.getPath());
+                frame.put("bytes", bytes);
+                frame.put("offeredMs", (transferStarted - started) / 1_000_000);
+                frame.put("transferMs", (System.nanoTime() - transferStarted) / 1_000_000);
+                frame.put("exifTime", ExifTime.read(file));
+                frames.add(frame);
+            } catch (Exception e) {
+                throw new CameraOpException("CAMERA_ERROR",
+                        "bracket frame " + (i + 1) + " of " + shots + ": " + e.getMessage());
+            }
+        }
+        result.put("burstMs", (System.nanoTime() - started) / 1_000_000);
+        result.put("positionAfter", simFocusPosition);
+        result.put("frames", frames);
+        result.put("complete", true);
+        if (request.samplePosition) {
+            result.put("positionSamples", new java.util.ArrayList<>());
+        }
+        result.put("totalMs", (System.nanoTime() - started) / 1_000_000);
+        logger.info("Simulated bracket of {} frames, increment {}", shots, increment);
+        return result;
+    }
+
+    /** Only the two properties the bracket work is about; anything else is "unavailable" (0x50). */
+    @Override
+    public synchronized java.util.Map<String, Object> getProperty(final long id, final int param) {
+        requireSimSession();
+        final byte[] data;
+        if (id == PROP_FOCUS_SHIFT_SETTING) {
+            data = simFocusStacking;
+        } else if (id == SIM_PROP_FOCUS_POSITION) {
+            data = java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    .putInt((int) simFocusPosition).array();
+        } else {
+            throw new CameraOpException("EDSDK_80", String.format(
+                    "EdsGetPropertySize of property 0x%08X failed: EDS_ERR_PROPERTIES_UNAVAILABLE (0x00000050)", id));
+        }
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("id", String.format("0x%08X", id));
+        result.put("param", param);
+        result.put("dataType", id == PROP_FOCUS_SHIFT_SETTING ? 14 : 9);
+        result.put("size", data.length);
+        result.put("hex", CanonBracketSource.hex(data));
+        final java.nio.ByteBuffer buffer = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        final java.util.List<Long> values = new java.util.ArrayList<>();
+        for (int i = 0; i < data.length; i += 4) {
+            values.add(Integer.toUnsignedLong(buffer.getInt(i)));
+        }
+        result.put("values", values);
+        return result;
+    }
+
+    private static final long SIM_PROP_FOCUS_POSITION = 0x0100046eL;
+
+    @Override
+    public synchronized java.util.Map<String, Object> setProperty(final long id, final int param, final byte[] data) {
+        requireSimSession();
+        if (id == PROP_FOCUS_SHIFT_SETTING && data.length == simFocusStacking.length) {
+            simFocusStacking = data.clone();
+        } else if (id == SIM_PROP_FOCUS_POSITION && data.length == 4) {
+            simFocusPosition = Integer.toUnsignedLong(
+                    java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt());
+        } else {
+            throw new CameraOpException("EDSDK_80", String.format(
+                    "write property 0x%08X failed: EDS_ERR_PROPERTIES_UNAVAILABLE (0x00000050)", id));
+        }
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("id", String.format("0x%08X", id));
+        result.put("param", param);
+        result.put("size", data.length);
+        result.put("hex", CanonBracketSource.hex(data));
+        return result;
+    }
+
+    @Override
+    public synchronized java.util.Map<String, Object> sendCommand(final long command, final int param) {
+        requireSimSession();
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("command", String.format("0x%08X", command));
+        result.put("param", param);
         return result;
     }
 

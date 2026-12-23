@@ -215,6 +215,80 @@ the value read back from the camera afterwards.
 The camera stacks the burst itself and writes **one composite JPEG** to the card. That is
 why capture always reads back off the card rather than streaming to the host.
 
+##### Reading and merging the setting (`getFocusStacking`, `setFocusStacking` with `merge`)
+
+`getFocusStacking` reads `kEdsPropID_FocusShiftSetting` as the camera holds it and returns
+`size`, `dataType`, `hex` (the raw bytes) and the fields of the table above that the size
+covers (`reserved` is returned as `flashInterval`).
+
+`setFocusStacking` with `merge: true` reads the setting, changes **only the fields given**,
+writes it back at the size the camera reported and reads it again. The result is as
+`getFocusStacking`, plus `previousHex` and `writtenHex`. A refused write fails with
+`EDSDK_<n>` and both byte strings in the message. Without `merge` the op is unchanged: it
+writes a whole 32-byte struct from the defaults above.
+
+##### The camera's own bracket to a folder (`captureBracket`)
+
+> Experimental: built to find out what the R8 allows. Nothing in this section has been
+> confirmed on a camera yet.
+
+One shutter press with focus bracketing on; the camera steps the lens and shoots the whole
+series, and every frame is downloaded straight into a folder (SaveTo Host, as
+`captureStack`). The lens switch must be on **AF**: Canon's bracketing does not run in MF.
+
+| arg | default | meaning |
+|---|---|---|
+| `folder` | required | absolute path on the machine running mohican; created |
+| `prefix` | `frame_` | files are `<prefix>NN.jpg`, from `01`, in the order the camera offers them |
+| `shots` | camera's setting | frames, 2-999 |
+| `increment` | camera's setting | focus increment (step width), 1-10 |
+| `af` | `false` | `true` presses the shutter with autofocus; `false` uses the non-AF press, so the bracket should start where the lens is |
+| `saveTo` | `host` | `host` or `both` |
+| `download` | `during` | `after` downloads only once the last frame was offered |
+| `idleMs` | `3000` | the bracket is taken as over when no new frame came for this long (500-60000) |
+| `holdMs` | `0` | how long the shutter button stays pressed |
+| `samplePosition` | `false` | poll the focus position about every 40 ms while the bracket runs |
+
+Before the shot the setting is merged with: bracketing on, depth compositing off, and
+`shots`/`increment` if given. If that changes anything it is written, and **written back as
+it was found after the bracket**, so a later `takePhotoToFile` is one photo again. If the
+setting cannot be read, the bracket is shot with whatever the camera holds (and `shots` or
+`increment` then fail).
+
+Result:
+
+```json
+{ "setting": { "version": 3, "focusShiftFunction": 1, "shootingNumber": 10, "stepWidth": 1, "...": 0 },
+  "settingWritten": true, "shots": 10,
+  "positionBefore": 123456, "positionAfter": null, "positionAfterError": "EDS_ERR_PROPERTIES_UNAVAILABLE (0x00000050)",
+  "pressMs": 12, "burstMs": 1310,
+  "frames": [ { "file": "D:\\scan\\p01\\frame_01.jpg", "bytes": 10312345, "offeredMs": 180,
+                "transferMs": 61, "exifTime": "2026:12:23 14:03:11.42" } ],
+  "complete": true, "totalMs": 2950 }
+```
+
+`positionBefore`/`positionAfter` are null with a `...Error` text when the camera will not
+give the focus position; that is not a failure of the op. `offeredMs` is when the camera
+offered the frame, counted from the accepted shutter press. `exifTime` is
+`DateTimeOriginal` with `SubSecTimeOriginal`, or null. `complete` is false when fewer
+frames came than the setting asked for (the lens reached the far end, or `idleMs` was too
+short). `positionSamples` (`[{ms, position}]`, changes only) is present with
+`samplePosition`. A failure names the frame: `bracket frame 4 of 10: ...`.
+
+#### Raw EDSDK access (`getProperty`, `setProperty`, `sendCommand`)
+
+Diagnostic ops for finding out what a camera body allows. They pass straight through to
+EDSDK with no checks; ids and values are JSON numbers or hex strings (`"0x01000457"`).
+
+| op | args | result |
+|---|---|---|
+| `getProperty` | `id`, `param?` (0) | `dataType`, `size`, `hex`, `values` (unsigned 32-bit words, when the size is a multiple of 4), `text` (strings) |
+| `setProperty` | `id`, `param?`, and `value` (one UInt32) or `hex` (the exact bytes) | `size`, `hex` as written |
+| `sendCommand` | `command`, `param?` | `EdsSendCommand(command, param)` |
+
+A refusal fails with `EDSDK_<n>` and the error's name in the message. `sendCommand` can
+press the shutter button; a press must be followed by the release (`param` 0).
+
 #### Auto focus
 
 `autoFocus` focuses on a point of the live view.

@@ -15,7 +15,7 @@ import java.util.concurrent.ExecutionException;
  * must fail loudly rather than silently return nothing.
  */
 public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface, CanonLiveViewSource, CanonAutoFocusSource,
-        CanonLensControlSource, CanonHostCaptureSource, CanonTemperatureSource {
+        CanonLensControlSource, CanonHostCaptureSource, CanonTemperatureSource, CanonBracketSource {
 
     private final CameraDriverRegistry registry;
 
@@ -339,6 +339,49 @@ public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface
     @Override
     public java.util.Map<String, Object> captureStack(final StackRequest request) throws Exception {
         return hostCaptureTarget().captureStack(request);
+    }
+
+    // --- camera focus bracketing and raw properties -----------------------
+
+    private CanonBracketSource bracketTarget() {
+        final CanonDriverWrapperInterface driver = target();
+        if (!(driver instanceof CanonBracketSource)) {
+            throw new UnsupportedOperationException("Camera driver " + registry.getActive().getId()
+                    + " cannot run the camera's focus bracketing; use the sdk driver");
+        }
+        return (CanonBracketSource) driver;
+    }
+
+    @Override
+    public java.util.Map<String, Object> getFocusStacking() throws Exception {
+        return bracketTarget().getFocusStacking();
+    }
+
+    @Override
+    public java.util.Map<String, Object> setFocusStacking(final java.util.Map<String, Integer> changes)
+            throws Exception {
+        return bracketTarget().setFocusStacking(changes);
+    }
+
+    @Override
+    public java.util.Map<String, Object> captureBracket(final BracketRequest request) throws Exception {
+        return bracketTarget().captureBracket(request);
+    }
+
+    @Override
+    public java.util.Map<String, Object> getProperty(final long id, final int param) throws Exception {
+        return bracketTarget().getProperty(id, param);
+    }
+
+    @Override
+    public java.util.Map<String, Object> setProperty(final long id, final int param, final byte[] data)
+            throws Exception {
+        return bracketTarget().setProperty(id, param, data);
+    }
+
+    @Override
+    public java.util.Map<String, Object> sendCommand(final long command, final int param) throws Exception {
+        return bracketTarget().sendCommand(command, param);
     }
 
     @Override
