@@ -172,7 +172,21 @@ class CameraHostCaptureCommandTest {
                 "moveAfterShutterMs", 60000).getErrorCode());
         assertEquals("BAD_REQUEST", run("captureStack", "positions", one, "folder", path,
                 "overlap", true, "liveView", "move").getErrorCode());
+        assertEquals("BAD_REQUEST", run("captureStack", "positions", one, "folder", path,
+                "settle", false, "moveAfterShutterMs", 100).getErrorCode());
+        assertEquals("BAD_REQUEST", run("captureStack", "positions", one, "folder", path,
+                "settle", "maybe").getErrorCode());
         assertFalse(new File(path).exists());
+
+        final File quick = temp.resolve("quick").toFile();
+        final Map<String, Object> noWait = data(run("captureStack",
+                "positions", Arrays.<Object>asList(10, 20, 30), "folder", quick.getPath(),
+                "settle", false, "temp", false, "downloadDuringNext", true));
+        assertEquals(3, files(noWait).size());
+        assertFalse(files(noWait).get(0).containsKey("tempStatus"));
+        assertTrue(new File(quick, "frame_03.jpg").isFile());
+        assertTrue(files(data(run("captureStack", "positions", one, "folder", quick.getPath(), "prefix", "t_")))
+                .get(0).containsKey("tempStatus"));
     }
 
     @Test

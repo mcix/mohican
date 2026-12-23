@@ -472,13 +472,20 @@ second loop that also reports where each photo's time went.
 | `moveAfterShutterMs` | none | command the next lens move this long after the shutter command was accepted, without waiting for the offer. Too short moves the lens during the exposure |
 | `shutter` | as set | `efcs`, `mechanical` or `electronic` for the stack (`kEdsPropID_ShutterType`); restored afterwards. The result then has `shutterType` and `previousShutterType` |
 | `detail` | `false` | run the second loop with every other value at its default, for a baseline with timing detail |
+| `settle` | `true` | `false` sends each shutter command right after the lens move command, without waiting for the lens to stop. Canon's reference does not say whether the camera then waits for the lens, so check the frames. Not with `moveAfterShutterMs` |
+| `temp` | `true` | `false` leaves `tempStatus` out and skips its read |
+| `downloadDuringNext` | `false` | fetch each photo after the shutter command of the next one, while the camera takes it |
 
 Extra fields per photo: `pressMs` (shutter command accepted), and from the second photo
 on `moveCommandMs` (focus position write accepted), `settleWaitMs` (polling until the
 lens was judged stopped) and `polls`. `focusMs` runs from the move command to the lens
 judged stopped plus `settleMs`; with `overlap` or `moveAfterShutterMs` that span includes
 the previous photo's download, so the per-photo sum is no longer the wall time (use
-`totalMs`). `liveView: move` cannot be combined with these arguments. Not yet measured on
+`totalMs`). `tempMs` is the time of the `tempStatus` read. With `settle: false`,
+`reachedPosition` is one reading taken when the camera offered the photo,
+`positionAtPress` one taken just before the shutter command, and `settleWaitMs` is 0.
+With `downloadDuringNext`, `shootMs` of a photo includes the download of the one before.
+`liveView: move` cannot be combined with these arguments. Not yet measured on
 the R8.
 
 #### Live view

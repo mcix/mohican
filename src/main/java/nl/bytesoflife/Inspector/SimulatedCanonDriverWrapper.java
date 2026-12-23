@@ -513,7 +513,9 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
                 entry.put("shootMs", 0L);
                 entry.put("transferMs", (System.nanoTime() - transferStarted) / 1_000_000);
                 entry.put("bytes", bytes);
-                entry.put("tempStatus", getTempStatus());
+                if (request.options.temp) {
+                    entry.put("tempStatus", getTempStatus());
+                }
                 files.add(entry);
             } catch (Exception e) {
                 if (e instanceof InterruptedException) {

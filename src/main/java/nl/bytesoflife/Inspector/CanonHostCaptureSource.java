@@ -72,7 +72,7 @@ public interface CanonHostCaptureSource {
      */
     final class StackOptions {
         public static final StackOptions DEFAULT = new StackOptions(FocusMotion.POLL_MS,
-                FocusMotion.STILL_READINGS, false, null, null, false);
+                FocusMotion.STILL_READINGS, false, null, null, false, true, true, false);
 
         /** Poll interval while waiting for the lens to stop. */
         public final long pollMs;
@@ -86,9 +86,24 @@ public interface CanonHostCaptureSource {
         public final Long shutterType;
         /** Report the timing detail even with every other value at its default. */
         public final boolean detail;
+        /** Wait for the lens to stop before each shutter command; false presses right after the move command. */
+        public final boolean settle;
+        /** Read {@code tempStatus} with every photo. */
+        public final boolean temp;
+        /** Download each photo after the shutter command of the next one, while the camera takes it. */
+        public final boolean downloadDuringNext;
 
         public StackOptions(final long pollMs, final int stillReads, final boolean overlap,
                             final Long moveAfterShutterMs, final Long shutterType, final boolean detail) {
+            this(pollMs, stillReads, overlap, moveAfterShutterMs, shutterType, detail, true, true, false);
+        }
+
+        public StackOptions(final long pollMs, final int stillReads, final boolean overlap,
+                            final Long moveAfterShutterMs, final Long shutterType, final boolean detail,
+                            final boolean settle, final boolean temp, final boolean downloadDuringNext) {
+            this.settle = settle;
+            this.temp = temp;
+            this.downloadDuringNext = downloadDuringNext;
             this.pollMs = pollMs;
             this.stillReads = stillReads;
             this.overlap = overlap;
@@ -99,7 +114,8 @@ public interface CanonHostCaptureSource {
 
         public boolean isDefault() {
             return pollMs == FocusMotion.POLL_MS && stillReads == FocusMotion.STILL_READINGS && !overlap
-                    && moveAfterShutterMs == null && shutterType == null && !detail;
+                    && moveAfterShutterMs == null && shutterType == null && !detail
+                    && settle && temp && !downloadDuringNext;
         }
     }
 

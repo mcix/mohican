@@ -1694,6 +1694,10 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                 }
                 long focusMs = msSince(focusStarted);
                 Map<String, Object> moveDetail = null;
+                // With downloadDuringNext: the previous photo, offered but not yet downloaded.
+                EdsDirectoryItemRef pendingItem = null;
+                Map<String, Object> pendingEntry = null;
+                File pendingFile = null;
 
                 final int command = EdsCameraCommand.kEdsCameraCommand_PressShutterButton.value();
                 for (int i = 0; i < count; i++) {
@@ -1711,6 +1715,8 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                         cancelTransfer(item);
                     }
 
+                    // Without the wait for the lens: where it was when the shutter command went out.
+                    final Long atPress = options.settle ? null : tryReadFocusPosition();
                     final long pressStarted = System.nanoTime();
                     commandWhenNotBusy("press shutter", () -> {
                         final EdsdkLibrary lib = CanonFactory.edsdkLibrary();
@@ -1738,6 +1744,14 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                         moveCommandMs = msSince(moveStarted);
                     }
 
+                    if (pendingItem != null) {
+                        // The camera is taking this photo; fetch the previous one meanwhile.
+                        failing = i - 1;
+                        downloadStackPhoto(capture, pendingItem, pendingFile, pendingEntry);
+                        failing = i;
+                        pendingItem = null;
+                    }
+
                     final EdsDirectoryItemRef item = capture.transfers.poll(TRANSFER_OFFER_TIMEOUT_MS,
                             TimeUnit.MILLISECONDS);
                     if (item == null) {
@@ -1745,6 +1759,10 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                                 + "transfer within " + TRANSFER_OFFER_TIMEOUT_MS / 1000 + " s of the shutter command");
                     }
                     final long shootMs = msSince(pressStarted);
+                    if (!options.settle) {
+                        // Where the lens is now that the photo exists, before it is sent on.
+                        reached = tryReadFocusPosition();
+                    }
 
                     if (hasNext && options.overlap && moveStarted == 0) {
                         moveStarted = System.nanoTime();
@@ -1753,38 +1771,37 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                         moveCommandMs = msSince(moveStarted);
                     }
 
-                    final long transferStarted = System.nanoTime();
-                    final long bytes;
-                    try {
-                        bytes = submit(() -> CanonSdkStorage.downloadTo(item, file));
-                    } catch (Exception e) {
-                        final int code = codeOf(e);
-                        if (code >= 0) {
-                            failIfError(code, "download to " + file);
-                        }
-                        throw e;
-                    }
-                    capture.shots++;
-                    final long transferMs = msSince(transferStarted);
-
                     final Map<String, Object> entry = new LinkedHashMap<>();
                     entry.put("file", file.getPath());
                     entry.put("position", position);
                     entry.put("reachedPosition", reached);
                     entry.put("focusMs", focusMs);
                     entry.put("shootMs", shootMs);
-                    entry.put("transferMs", transferMs);
-                    entry.put("bytes", bytes);
-                    entry.put("tempStatus", getTempStatus());
+                    entry.put("transferMs", null);
+                    entry.put("bytes", null);
+                    if (options.temp) {
+                        final long tempStarted = System.nanoTime();
+                        entry.put("tempStatus", getTempStatus());
+                        entry.put("tempMs", msSince(tempStarted));
+                    }
                     entry.put("pressMs", pressMs);
+                    if (!options.settle) {
+                        entry.put("positionAtPress", atPress);
+                    }
                     if (moveDetail != null) {
                         entry.putAll(moveDetail);
                     }
                     files.add(entry);
+                    if (options.downloadDuringNext && hasNext) {
+                        pendingItem = item;
+                        pendingFile = file;
+                        pendingEntry = entry;
+                    } else {
+                        downloadStackPhoto(capture, item, file, entry);
+                    }
                     logger.info("Stack photo {}/{}: position {} (reached {}), focus {} ms {}, press {} ms, "
-                                    + "shoot {} ms, transfer {} ms, {} bytes -> {}", i + 1, count, position, reached,
-                            focusMs, moveDetail == null ? "" : moveDetail, pressMs, shootMs, transferMs, bytes,
-                            file.getName());
+                                    + "shoot {} ms -> {}", i + 1, count, position, reached,
+                            focusMs, moveDetail == null ? "" : moveDetail, pressMs, shootMs, file.getName());
 
                     if (hasNext) {
                         failing = i + 1;
@@ -1794,24 +1811,27 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                                     () -> writeUInt32Now(PROP_FOCUS_POSITION, next));
                             moveCommandMs = msSince(moveStarted);
                         }
-                        final long settleStarted = System.nanoTime();
                         final int[] polls = new int[1];
-                        final FocusMotion.Still still = FocusMotion.waitUntilStill(() -> {
-                            polls[0]++;
-                            return tryReadFocusPosition();
-                        }, reached, Thread::sleep, options.pollMs, options.stillReads, FocusMotion.TIMEOUT_MS,
-                                FocusMotion.MIN_WAIT_IF_UNMOVED_MS, FocusMotion.NO_LISTENER);
-                        if (!still.everReadable) {
-                            logger.warn("Stack: the focus position was not readable after the move to {}; "
-                                    + "cannot tell whether the lens moved", next);
-                        } else if (still.timedOut) {
-                            logger.warn("Stack: the lens had not settled {} ms after the move to {}; last position {}",
-                                    FocusMotion.TIMEOUT_MS, next, still.position);
-                        } else if (still.position.equals(reached) && still.position != next) {
-                            logger.warn("Stack: the lens did not move (still at {}, asked for {})", reached, next);
+                        long settleWaitMs = 0;
+                        if (options.settle) {
+                            final long settleStarted = System.nanoTime();
+                            final FocusMotion.Still still = FocusMotion.waitUntilStill(() -> {
+                                polls[0]++;
+                                return tryReadFocusPosition();
+                            }, reached, Thread::sleep, options.pollMs, options.stillReads, FocusMotion.TIMEOUT_MS,
+                                    FocusMotion.MIN_WAIT_IF_UNMOVED_MS, FocusMotion.NO_LISTENER);
+                            if (!still.everReadable) {
+                                logger.warn("Stack: the focus position was not readable after the move to {}; "
+                                        + "cannot tell whether the lens moved", next);
+                            } else if (still.timedOut) {
+                                logger.warn("Stack: the lens had not settled {} ms after the move to {}; last position {}",
+                                        FocusMotion.TIMEOUT_MS, next, still.position);
+                            } else if (still.position.equals(reached) && still.position != next) {
+                                logger.warn("Stack: the lens did not move (still at {}, asked for {})", reached, next);
+                            }
+                            settleWaitMs = msSince(settleStarted);
+                            reached = still.position;
                         }
-                        final long settleWaitMs = msSince(settleStarted);
-                        reached = still.position;
                         if (request.settleMs > 0) {
                             Thread.sleep(request.settleMs);
                         }
@@ -1850,6 +1870,25 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         result.put("files", files);
         result.put("totalMs", totalMs);
         return result;
+    }
+
+    /** Fetches one stack photo to its file and completes its result entry. */
+    private void downloadStackPhoto(final HostCapture capture, final EdsDirectoryItemRef item, final File file,
+                                    final Map<String, Object> entry) throws Exception {
+        final long transferStarted = System.nanoTime();
+        final long bytes;
+        try {
+            bytes = submit(() -> CanonSdkStorage.downloadTo(item, file));
+        } catch (Exception e) {
+            final int code = codeOf(e);
+            if (code >= 0) {
+                failIfError(code, "download to " + file);
+            }
+            throw e;
+        }
+        capture.shots++;
+        entry.put("transferMs", msSince(transferStarted));
+        entry.put("bytes", bytes);
     }
 
     /**

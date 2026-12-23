@@ -337,7 +337,7 @@ public class CameraCommandService {
                 final CanonHostCaptureSource.StackOptions options = stackOptions(c);
                 if (!options.isDefault() && liveView == CanonHostCaptureSource.LiveViewMode.MOVE) {
                     throw new IllegalArgumentException("'liveView' move cannot be combined with pollMs, "
-                            + "stillReads, overlap, moveAfterShutterMs, shutter or detail");
+                            + "stillReads, overlap, moveAfterShutterMs, shutter, detail, settle, temp or downloadDuringNext");
                 }
                 final CanonHostCaptureSource target = hostCapture();
                 createFolder(folder);
@@ -532,8 +532,13 @@ public class CameraCommandService {
                             + shutter);
             }
         }
+        final boolean settle = flag(c, "settle", true);
+        if (!settle && moveAfterShutterMs != null) {
+            throw new IllegalArgumentException("'settle' false cannot be combined with moveAfterShutterMs");
+        }
         return new CanonHostCaptureSource.StackOptions(Math.round(pollMs), stillReads, flag(c, "overlap"),
-                moveAfterShutterMs, shutterType, flag(c, "detail"));
+                moveAfterShutterMs, shutterType, flag(c, "detail"), settle, flag(c, "temp", true),
+                flag(c, "downloadDuringNext"));
     }
 
     /**
@@ -564,8 +569,19 @@ public class CameraCommandService {
 
     /** True for JSON {@code true} or the string "true". */
     private static boolean flag(final CameraCommand c, final String name) {
+        return flag(c, name, false);
+    }
+
+    private static boolean flag(final CameraCommand c, final String name, final boolean fallback) {
         final Object raw = c.getArgs().get(name);
-        return raw != null && (Boolean.TRUE.equals(raw) || "true".equalsIgnoreCase(String.valueOf(raw).trim()));
+        if (raw == null) {
+            return fallback;
+        }
+        final String text = String.valueOf(raw).trim();
+        if (!"true".equalsIgnoreCase(text) && !"false".equalsIgnoreCase(text)) {
+            throw new IllegalArgumentException("'" + name + "' must be true or false, got: " + text);
+        }
+        return "true".equalsIgnoreCase(text);
     }
 
     /**
