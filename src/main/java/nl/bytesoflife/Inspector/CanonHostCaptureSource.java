@@ -66,6 +66,43 @@ public interface CanonHostCaptureSource {
         }
     }
 
+    /**
+     * The optional speed arguments of {@code captureStack}. {@link #DEFAULT} is the
+     * behaviour without any of them.
+     */
+    final class StackOptions {
+        public static final StackOptions DEFAULT = new StackOptions(FocusMotion.POLL_MS,
+                FocusMotion.STILL_READINGS, false, null, null, false);
+
+        /** Poll interval while waiting for the lens to stop. */
+        public final long pollMs;
+        /** Equal readings in a row that count as stopped. */
+        public final int stillReads;
+        /** Command the next lens move as soon as the camera offers the photo, and download while the lens travels. */
+        public final boolean overlap;
+        /** Command the next lens move this long after the shutter was accepted, without waiting for the offer; or null. */
+        public final Long moveAfterShutterMs;
+        /** {@code kEdsPropID_ShutterType} for the stack (0 = electronic first curtain, 2 = mechanical, 3 = electronic), or null to leave it. */
+        public final Long shutterType;
+        /** Report the timing detail even with every other value at its default. */
+        public final boolean detail;
+
+        public StackOptions(final long pollMs, final int stillReads, final boolean overlap,
+                            final Long moveAfterShutterMs, final Long shutterType, final boolean detail) {
+            this.pollMs = pollMs;
+            this.stillReads = stillReads;
+            this.overlap = overlap;
+            this.moveAfterShutterMs = moveAfterShutterMs;
+            this.shutterType = shutterType;
+            this.detail = detail;
+        }
+
+        public boolean isDefault() {
+            return pollMs == FocusMotion.POLL_MS && stillReads == FocusMotion.STILL_READINGS && !overlap
+                    && moveAfterShutterMs == null && shutterType == null && !detail;
+        }
+    }
+
     /** One {@code captureStack}: a photo per focus position, each into its own file. */
     final class StackRequest {
         /** Focus positions, 0..0xFFFFFFFF, in shooting order. */
@@ -80,10 +117,18 @@ public interface CanonHostCaptureSource {
         public final long settleMs;
         public final LiveViewMode liveView;
         public final SaveTo saveTo;
+        public final StackOptions options;
 
         public StackRequest(final List<Long> positions, final List<File> files,
                             final CanonLensControlSource.Approach approach, final double overshoot,
                             final long settleMs, final LiveViewMode liveView, final SaveTo saveTo) {
+            this(positions, files, approach, overshoot, settleMs, liveView, saveTo, StackOptions.DEFAULT);
+        }
+
+        public StackRequest(final List<Long> positions, final List<File> files,
+                            final CanonLensControlSource.Approach approach, final double overshoot,
+                            final long settleMs, final LiveViewMode liveView, final SaveTo saveTo,
+                            final StackOptions options) {
             if (positions.isEmpty() || positions.size() != files.size()) {
                 throw new IllegalArgumentException("a stack needs one file per position, and at least one");
             }
@@ -94,6 +139,7 @@ public interface CanonHostCaptureSource {
             this.settleMs = settleMs;
             this.liveView = liveView;
             this.saveTo = saveTo;
+            this.options = options;
         }
     }
 

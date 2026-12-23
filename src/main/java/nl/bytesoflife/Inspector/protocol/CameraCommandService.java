@@ -334,11 +334,16 @@ public class CameraCommandService {
                 for (int i = 0; i < positions.size(); i++) {
                     files.add(new File(folder, stackFileName(prefix, i)));
                 }
+                final CanonHostCaptureSource.StackOptions options = stackOptions(c);
+                if (!options.isDefault() && liveView == CanonHostCaptureSource.LiveViewMode.MOVE) {
+                    throw new IllegalArgumentException("'liveView' move cannot be combined with pollMs, "
+                            + "stillReads, overlap, moveAfterShutterMs, shutter or detail");
+                }
                 final CanonHostCaptureSource target = hostCapture();
                 createFolder(folder);
                 return CameraResult.ok(id, op, activeDriverId(), target.captureStack(
                         new CanonHostCaptureSource.StackRequest(positions, files, approach, overshoot,
-                                Math.round(settleMs), liveView, saveTo)));
+                                Math.round(settleMs), liveView, saveTo, options)));
             }
 
             case "captureBracket": {
@@ -364,6 +369,17 @@ public class CameraCommandService {
                 if (download != null && !download.equals("during") && !download.equals("after")) {
                     throw new IllegalArgumentException("'download' must be during or after, got: " + download);
                 }
+                final Long startPosition = c.getArgs().get("position") == null
+                        ? null : requireUnsignedInt32(c, "position");
+                final String bracketApproachArg = c.getString("approach");
+                final CanonLensControlSource.Approach bracketApproach = bracketApproachArg == null
+                        ? CanonLensControlSource.Approach.FAR
+                        : CanonLensControlSource.Approach.fromId(bracketApproachArg);
+                if (bracketApproach == null) {
+                    throw new IllegalArgumentException("'approach' must be far, near or none, got: "
+                            + bracketApproachArg);
+                }
+                final double bracketOvershoot = optionalNonNegative(c, "overshoot", FocusMotion.DEFAULT_OVERSHOOT);
                 final Integer expect = c.getInt("expect");
                 if (expect != null && (expect < 1 || expect > 999)) {
                     throw new IllegalArgumentException("'expect' must be 1..999, got: " + expect);
@@ -374,7 +390,8 @@ public class CameraCommandService {
                 return CameraResult.ok(id, op, activeDriverId(), target.captureBracket(
                         new CanonBracketSource.BracketRequest(folder, prefix, shots, increment, saveTo,
                                 flag(c, "af"), Math.round(idleMs), Math.round(holdMs),
-                                "after".equals(download), flag(c, "samplePosition"), expect)));
+                                "after".equals(download), flag(c, "samplePosition"), expect, startPosition,
+                                bracketApproach, bracketOvershoot)));
             }
 
             // --- raw EDSDK access, for finding out what a camera body allows ---
@@ -478,6 +495,46 @@ public class CameraCommandService {
     }
 
     static final long DEFAULT_BRACKET_IDLE_MS = 3000;
+
+    /** The optional speed arguments of {@code captureStack}; all absent is today's behaviour. */
+    private static CanonHostCaptureSource.StackOptions stackOptions(final CameraCommand c) {
+        final double pollMs = optionalNonNegative(c, "pollMs", FocusMotion.POLL_MS);
+        if (pollMs < 5 || pollMs > 1000) {
+            throw new IllegalArgumentException("'pollMs' must be 5..1000, got: " + pollMs);
+        }
+        final int stillReads = c.getInt("stillReads", FocusMotion.STILL_READINGS);
+        if (stillReads < 2 || stillReads > 10) {
+            throw new IllegalArgumentException("'stillReads' must be 2..10, got: " + stillReads);
+        }
+        Long moveAfterShutterMs = null;
+        if (c.getArgs().get("moveAfterShutterMs") != null) {
+            final double value = optionalNonNegative(c, "moveAfterShutterMs", 0);
+            if (value > 5000) {
+                throw new IllegalArgumentException("'moveAfterShutterMs' must be at most 5000");
+            }
+            moveAfterShutterMs = Math.round(value);
+        }
+        Long shutterType = null;
+        final String shutter = c.getString("shutter");
+        if (shutter != null) {
+            switch (shutter.trim().toLowerCase()) {
+                case "efcs":
+                    shutterType = 0L;
+                    break;
+                case "mechanical":
+                    shutterType = 2L;
+                    break;
+                case "electronic":
+                    shutterType = 3L;
+                    break;
+                default:
+                    throw new IllegalArgumentException("'shutter' must be efcs, mechanical or electronic, got: "
+                            + shutter);
+            }
+        }
+        return new CanonHostCaptureSource.StackOptions(Math.round(pollMs), stillReads, flag(c, "overlap"),
+                moveAfterShutterMs, shutterType, flag(c, "detail"));
+    }
 
     /**
      * The driver for the camera's own focus bracketing and the raw property ops;

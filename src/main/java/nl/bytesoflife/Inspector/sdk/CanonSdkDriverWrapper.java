@@ -1015,6 +1015,9 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
     /** Pseudo-property that switches the properties above on, written before EdsOpenSession. */
     private static final int PROP_ENABLE = 0x01000000;
 
+    /** EDSDK {@code kEdsPropID_ShutterType}: 0 = electronic first curtain, 2 = mechanical, 3 = electronic. */
+    private static final int PROP_SHUTTER_TYPE = 0x01000461;
+
     private static final int EDGE_NEAR = 1;
     private static final int EDGE_FAR = 2;
 
@@ -1026,6 +1029,11 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
             {PROP_REGISTER_FOCUS_EDGE, 0x5B960B1C},
             {PROP_DRIVE_FOCUS_TO_EDGE, 0x5AB16AAC},
             {PROP_FOCUS_POSITION, 0x5F745B48},
+            // 6.16.2 "Focus bracketing settings": without it the property answers
+            // EDS_ERR_PROTECTION_VIOLATION already at EdsGetPropertySize (measured on an R8).
+            {(int) PROP_FOCUS_SHIFT_SETTING, 0x707571DF},
+            // 6.24.2 "Shutter mode".
+            {PROP_SHUTTER_TYPE, 0x4C157D57},
     };
 
     /**
@@ -1208,6 +1216,10 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                 return "DriveFocusToEdge";
             case PROP_FOCUS_POSITION:
                 return "FocusPosition";
+            case (int) PROP_FOCUS_SHIFT_SETTING:
+                return "FocusShiftSetting";
+            case PROP_SHUTTER_TYPE:
+                return "ShutterType";
             default:
                 return "0x" + Integer.toHexString(propertyId);
         }
@@ -1579,6 +1591,9 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
     @Override
     public Map<String, Object> captureStack(final StackRequest request) throws Exception {
         requireSessionForLens();
+        if (!request.options.isDefault()) {
+            return captureStackTuned(request);
+        }
         final long started = System.nanoTime();
         final int count = request.positions.size();
         final List<Map<String, Object>> files = new ArrayList<>();
@@ -1627,6 +1642,211 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         final long totalMs = msSince(started);
         logger.info("Stack of {} photos done in {} ms ({} ms per photo)", count, totalMs, totalMs / count);
         final Map<String, Object> result = new LinkedHashMap<>();
+        result.put("files", files);
+        result.put("totalMs", totalMs);
+        return result;
+    }
+
+    /**
+     * captureStack with any of the optional speed arguments. Kept apart from the
+     * loop above so that a stack without them runs exactly the code it always did.
+     * <p>
+     * What differs: the poll interval and the number of equal readings that count as
+     * "lens stopped" are the caller's; the next lens move can be commanded as soon as
+     * the camera offers the photo (or a fixed time after the shutter), so the download
+     * runs while the lens travels; the shutter mode can be set for the stack; and
+     * every photo reports where its time went.
+     */
+    private Map<String, Object> captureStackTuned(final StackRequest request) throws Exception {
+        final StackOptions options = request.options;
+        final long started = System.nanoTime();
+        final int count = request.positions.size();
+        final List<Map<String, Object>> files = new ArrayList<>();
+        final Map<String, Object> result = new LinkedHashMap<>();
+        final HostCapture capture = beginHostCapture(request.liveView, request.saveTo);
+        Long previousShutter = null;
+        boolean shutterChanged = false;
+        // The photo a failure is reported against: the next one while the lens moves to it.
+        int failing = 0;
+        try {
+            try {
+                if (options.shutterType != null) {
+                    previousShutter = readUInt32(PROP_SHUTTER_TYPE, "read ShutterType");
+                    if (previousShutter.longValue() != options.shutterType) {
+                        shutterChanged = true;
+                        commandWhenNotBusy("set ShutterType " + options.shutterType,
+                                () -> writeUInt32Now(PROP_SHUTTER_TYPE, options.shutterType));
+                    }
+                    result.put("shutterType", options.shutterType);
+                    result.put("previousShutterType", previousShutter);
+                }
+                logger.info("Stack of {} photos (tuned: poll {} ms, {} equal readings, overlap {}, move after "
+                                + "shutter {}, shutter type {}): prepared in {} ms", count, options.pollMs,
+                        options.stillReads, options.overlap,
+                        options.moveAfterShutterMs == null ? "off" : options.moveAfterShutterMs + " ms",
+                        options.shutterType == null ? "as set" : options.shutterType, msSince(started));
+
+                long focusStarted = System.nanoTime();
+                Long reached = moveFocusForStack(request.positions.get(0), request.approach, request.overshoot,
+                        false);
+                if (request.settleMs > 0) {
+                    Thread.sleep(request.settleMs);
+                }
+                long focusMs = msSince(focusStarted);
+                Map<String, Object> moveDetail = null;
+
+                final int command = EdsCameraCommand.kEdsCameraCommand_PressShutterButton.value();
+                for (int i = 0; i < count; i++) {
+                    failing = i;
+                    final long position = request.positions.get(i);
+                    final File file = request.files.get(i);
+                    final boolean hasNext = i + 1 < count;
+                    final long next = hasNext ? request.positions.get(i + 1) : 0;
+
+                    final List<EdsDirectoryItemRef> stale = new ArrayList<>();
+                    capture.transfers.drainTo(stale);
+                    for (EdsDirectoryItemRef item : stale) {
+                        logger.warn("Discarding an extra file the camera offered for the previous photo "
+                                + "(image quality set to RAW+JPEG?)");
+                        cancelTransfer(item);
+                    }
+
+                    final long pressStarted = System.nanoTime();
+                    commandWhenNotBusy("press shutter", () -> {
+                        final EdsdkLibrary lib = CanonFactory.edsdkLibrary();
+                        final int pressed = lib.EdsSendCommand(cameraRef, command,
+                                EdsShutterButton.kEdsCameraCommand_ShutterButton_Completely_NonAF.value());
+                        final int released = lib.EdsSendCommand(cameraRef, command,
+                                EdsShutterButton.kEdsCameraCommand_ShutterButton_OFF.value());
+                        if (pressed == OK && released != OK) {
+                            logger.warn("Releasing the shutter button failed: {}", codeText(released));
+                        }
+                        return pressed;
+                    });
+                    final long pressMs = msSince(pressStarted);
+
+                    long moveStarted = 0;
+                    long moveCommandMs = 0;
+                    if (hasNext && options.moveAfterShutterMs != null) {
+                        final long wait = options.moveAfterShutterMs - (msSince(pressStarted) - pressMs);
+                        if (wait > 0) {
+                            Thread.sleep(wait);
+                        }
+                        moveStarted = System.nanoTime();
+                        commandWhenNotBusy("set FocusPosition " + next,
+                                () -> writeUInt32Now(PROP_FOCUS_POSITION, next));
+                        moveCommandMs = msSince(moveStarted);
+                    }
+
+                    final EdsDirectoryItemRef item = capture.transfers.poll(TRANSFER_OFFER_TIMEOUT_MS,
+                            TimeUnit.MILLISECONDS);
+                    if (item == null) {
+                        throw new CameraOpException("NO_TRANSFER", "the camera did not offer the photo for "
+                                + "transfer within " + TRANSFER_OFFER_TIMEOUT_MS / 1000 + " s of the shutter command");
+                    }
+                    final long shootMs = msSince(pressStarted);
+
+                    if (hasNext && options.overlap && moveStarted == 0) {
+                        moveStarted = System.nanoTime();
+                        commandWhenNotBusy("set FocusPosition " + next,
+                                () -> writeUInt32Now(PROP_FOCUS_POSITION, next));
+                        moveCommandMs = msSince(moveStarted);
+                    }
+
+                    final long transferStarted = System.nanoTime();
+                    final long bytes;
+                    try {
+                        bytes = submit(() -> CanonSdkStorage.downloadTo(item, file));
+                    } catch (Exception e) {
+                        final int code = codeOf(e);
+                        if (code >= 0) {
+                            failIfError(code, "download to " + file);
+                        }
+                        throw e;
+                    }
+                    capture.shots++;
+                    final long transferMs = msSince(transferStarted);
+
+                    final Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("file", file.getPath());
+                    entry.put("position", position);
+                    entry.put("reachedPosition", reached);
+                    entry.put("focusMs", focusMs);
+                    entry.put("shootMs", shootMs);
+                    entry.put("transferMs", transferMs);
+                    entry.put("bytes", bytes);
+                    entry.put("tempStatus", getTempStatus());
+                    entry.put("pressMs", pressMs);
+                    if (moveDetail != null) {
+                        entry.putAll(moveDetail);
+                    }
+                    files.add(entry);
+                    logger.info("Stack photo {}/{}: position {} (reached {}), focus {} ms {}, press {} ms, "
+                                    + "shoot {} ms, transfer {} ms, {} bytes -> {}", i + 1, count, position, reached,
+                            focusMs, moveDetail == null ? "" : moveDetail, pressMs, shootMs, transferMs, bytes,
+                            file.getName());
+
+                    if (hasNext) {
+                        failing = i + 1;
+                        if (moveStarted == 0) {
+                            moveStarted = System.nanoTime();
+                            commandWhenNotBusy("set FocusPosition " + next,
+                                    () -> writeUInt32Now(PROP_FOCUS_POSITION, next));
+                            moveCommandMs = msSince(moveStarted);
+                        }
+                        final long settleStarted = System.nanoTime();
+                        final int[] polls = new int[1];
+                        final FocusMotion.Still still = FocusMotion.waitUntilStill(() -> {
+                            polls[0]++;
+                            return tryReadFocusPosition();
+                        }, reached, Thread::sleep, options.pollMs, options.stillReads, FocusMotion.TIMEOUT_MS,
+                                FocusMotion.MIN_WAIT_IF_UNMOVED_MS, FocusMotion.NO_LISTENER);
+                        if (!still.everReadable) {
+                            logger.warn("Stack: the focus position was not readable after the move to {}; "
+                                    + "cannot tell whether the lens moved", next);
+                        } else if (still.timedOut) {
+                            logger.warn("Stack: the lens had not settled {} ms after the move to {}; last position {}",
+                                    FocusMotion.TIMEOUT_MS, next, still.position);
+                        } else if (still.position.equals(reached) && still.position != next) {
+                            logger.warn("Stack: the lens did not move (still at {}, asked for {})", reached, next);
+                        }
+                        final long settleWaitMs = msSince(settleStarted);
+                        reached = still.position;
+                        if (request.settleMs > 0) {
+                            Thread.sleep(request.settleMs);
+                        }
+                        focusMs = msSince(moveStarted);
+                        moveDetail = new LinkedHashMap<>();
+                        moveDetail.put("moveCommandMs", moveCommandMs);
+                        moveDetail.put("settleWaitMs", settleWaitMs);
+                        moveDetail.put("polls", polls[0]);
+                    }
+                }
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                final String message = "photo " + (failing + 1) + " of " + count + " (position "
+                        + request.positions.get(failing) + "): " + e.getMessage();
+                logger.error("Stack failed at {}", message);
+                throw new CameraOpException(opCodeOf(e), message);
+            } finally {
+                if (shutterChanged && sessionOpen && cameraRef != null) {
+                    final long restoreTo = previousShutter;
+                    try {
+                        commandWhenNotBusy("restore ShutterType " + restoreTo,
+                                () -> writeUInt32Now(PROP_SHUTTER_TYPE, restoreTo));
+                    } catch (Exception e) {
+                        logger.error("Could not restore ShutterType to {}", restoreTo, e);
+                        result.put("shutterRestoreError", String.valueOf(e.getMessage()));
+                    }
+                }
+            }
+        } finally {
+            endHostCapture(capture);
+        }
+        final long totalMs = msSince(started);
+        logger.info("Stack of {} photos done in {} ms ({} ms per photo)", count, totalMs, totalMs / count);
         result.put("files", files);
         result.put("totalMs", totalMs);
         return result;
@@ -2010,56 +2230,158 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         return result;
     }
 
+    /**
+     * The single-value bracketing properties of EDSDK 13.21.10, by the field of
+     * {@code EdsFocusShiftSet} they stand for. Canon's reference lists them for the
+     * EOS R8 Mark II only; they are the second route when the struct is refused.
+     */
+    private static final Object[][] BRACKET_SUB_PROPERTIES = {
+            {"focusShiftFunction", 0x000004f9L},
+            {"shootingNumber", 0x001004faL},
+            {"stepWidth", 0x000004fbL},
+            {"exposureSmoothing", 0x000004fcL},
+            {"focusStackingFunction", 0x000004fdL},
+            {"focusStackingTrimming", 0x000004feL},
+    };
+
+    /** The bracketing setting as read: through the struct, or field by field. */
+    private static final class BracketSetting {
+        /** The struct's bytes, or null when read through the single-value properties. */
+        byte[] raw;
+        int dataType;
+        /** Why the struct was not used, when it was not. */
+        String structError;
+        final Map<String, Object> fields = new LinkedHashMap<>();
+
+        boolean on() {
+            return Integer.valueOf(1).equals(fields.get("focusShiftFunction"));
+        }
+    }
+
+    /**
+     * @param codeOut receives the EDSDK code that made the setting unreadable
+     * @return the setting, or null when neither route can read it
+     */
+    private BracketSetting readBracketSetting(final int[] codeOut) throws Exception {
+        final BracketSetting setting = new BracketSetting();
+        final RawProperty struct = readRaw(PROP_FOCUS_SHIFT_SETTING, 0);
+        if (struct.code == OK && struct.data.length >= 20) {
+            setting.raw = struct.data;
+            setting.dataType = struct.dataType;
+            setting.fields.putAll(CanonBracketSource.decodeFocusStacking(struct.data));
+            return setting;
+        }
+        setting.structError = struct.code == OK ? "only " + struct.size + " bytes" : codeText(struct.code);
+        for (Object[] sub : BRACKET_SUB_PROPERTIES) {
+            final RawProperty value = readRaw((Long) sub[1], 0);
+            if (value.code != OK || value.data.length < 4) {
+                // The struct's refusal is the one worth reporting: it is the documented route.
+                codeOut[0] = struct.code != OK ? struct.code : value.code;
+                return null;
+            }
+            setting.fields.put((String) sub[0], java.nio.ByteBuffer.wrap(value.data)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt());
+        }
+        return setting;
+    }
+
+    private static Map<String, Object> bracketSettingResult(final BracketSetting setting) {
+        final Map<String, Object> result = new LinkedHashMap<>();
+        if (setting.raw != null) {
+            result.put("source", "struct");
+            result.put("size", setting.raw.length);
+            result.put("dataType", setting.dataType);
+            result.put("hex", CanonBracketSource.hex(setting.raw));
+        } else {
+            result.put("source", "properties");
+            result.put("structError", setting.structError);
+        }
+        result.putAll(setting.fields);
+        return result;
+    }
+
+    /**
+     * Write the fields that differ from {@code current}; a busy camera is retried.
+     *
+     * @return the setting as it now is, or {@code current} itself when nothing differed
+     */
+    private BracketSetting writeBracketSetting(final BracketSetting current, final Map<String, Integer> changes)
+            throws Exception {
+        final Map<String, Integer> differing = new LinkedHashMap<>();
+        for (Map.Entry<String, Integer> change : changes.entrySet()) {
+            if (!change.getValue().equals(current.fields.get(change.getKey()))) {
+                differing.put(change.getKey(), change.getValue());
+            }
+        }
+        if (differing.isEmpty()) {
+            return current;
+        }
+        final BracketSetting next = new BracketSetting();
+        next.dataType = current.dataType;
+        next.structError = current.structError;
+        if (current.raw != null) {
+            final byte[] wanted = CanonBracketSource.applyFocusStacking(current.raw, differing);
+            commandWhenNotBusy("write FocusShiftSetting " + CanonBracketSource.hex(wanted) + " (was "
+                    + CanonBracketSource.hex(current.raw) + ")", () -> writeRawNow(PROP_FOCUS_SHIFT_SETTING, 0, wanted));
+            next.raw = wanted;
+            next.fields.putAll(CanonBracketSource.decodeFocusStacking(wanted));
+        } else {
+            next.fields.putAll(current.fields);
+            for (Map.Entry<String, Integer> change : differing.entrySet()) {
+                Long id = null;
+                for (Object[] sub : BRACKET_SUB_PROPERTIES) {
+                    if (sub[0].equals(change.getKey())) {
+                        id = (Long) sub[1];
+                    }
+                }
+                if (id == null) {
+                    throw new IllegalArgumentException("'" + change.getKey()
+                            + "' cannot be set on this camera: it has no property of its own");
+                }
+                final long property = id;
+                final byte[] data = java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .putInt(change.getValue()).array();
+                commandWhenNotBusy("write " + change.getKey() + " = " + change.getValue()
+                        + String.format(" (property 0x%08X)", property), () -> writeRawNow(property, 0, data));
+                next.fields.put(change.getKey(), change.getValue());
+            }
+        }
+        logger.info("Focus bracketing setting written: {} (now {})", differing, next.fields);
+        return next;
+    }
+
     @Override
     public Map<String, Object> getFocusStacking() throws Exception {
         requireSessionForLens();
-        final RawProperty raw = readRaw(PROP_FOCUS_SHIFT_SETTING, 0);
-        failIfError(raw.code, raw.stage + " of FocusShiftSetting");
-        logger.info("FocusShiftSetting: type {}, {} bytes, {}", raw.dataType, raw.size,
-                CanonBracketSource.hex(raw.data));
-        return focusStackingResult(raw);
-    }
-
-    private static Map<String, Object> focusStackingResult(final RawProperty raw) {
-        final Map<String, Object> result = new LinkedHashMap<>();
-        result.put("size", raw.size);
-        result.put("dataType", raw.dataType);
-        result.put("hex", CanonBracketSource.hex(raw.data));
-        result.putAll(CanonBracketSource.decodeFocusStacking(raw.data));
-        return result;
+        final int[] code = new int[1];
+        final BracketSetting setting = readBracketSetting(code);
+        if (setting == null) {
+            failIfError(code[0], "read FocusShiftSetting");
+            throw new CameraOpException("BRACKET_SETTING", "the focus bracketing setting is not readable");
+        }
+        logger.info("Focus bracketing setting ({}): {}", setting.raw != null ? "struct" : "properties",
+                setting.fields);
+        return bracketSettingResult(setting);
     }
 
     @Override
     public Map<String, Object> setFocusStacking(final Map<String, Integer> changes) throws Exception {
         requireSessionForLens();
-        final RawProperty before = readRaw(PROP_FOCUS_SHIFT_SETTING, 0);
-        failIfError(before.code, before.stage + " of FocusShiftSetting");
-        final byte[] wanted = CanonBracketSource.applyFocusStacking(before.data, changes);
-        writeFocusStacking(wanted, "was " + CanonBracketSource.hex(before.data));
-
-        final RawProperty after = readRaw(PROP_FOCUS_SHIFT_SETTING, 0);
-        failIfError(after.code, after.stage + " of FocusShiftSetting after the write");
-        final Map<String, Object> result = focusStackingResult(after);
-        result.put("previousHex", CanonBracketSource.hex(before.data));
-        result.put("writtenHex", CanonBracketSource.hex(wanted));
+        final int[] code = new int[1];
+        final BracketSetting before = readBracketSetting(code);
+        if (before == null) {
+            failIfError(code[0], "read FocusShiftSetting");
+            throw new CameraOpException("BRACKET_SETTING", "the focus bracketing setting is not readable");
+        }
+        final BracketSetting written = writeBracketSetting(before, changes);
+        final BracketSetting after = readBracketSetting(code);
+        final Map<String, Object> result = bracketSettingResult(after != null ? after : written);
+        result.put("previous", new LinkedHashMap<>(before.fields));
+        if (before.raw != null && written.raw != null) {
+            result.put("previousHex", CanonBracketSource.hex(before.raw));
+            result.put("writtenHex", CanonBracketSource.hex(written.raw));
+        }
         return result;
-    }
-
-    /** Write the whole setting; a refusal carries the bytes in its message, for whoever reads the failure. */
-    private void writeFocusStacking(final byte[] wanted, final String context) throws Exception {
-        final int code = writeRaw(PROP_FOCUS_SHIFT_SETTING, 0, wanted);
-        if (code == OK) {
-            logger.info("FocusShiftSetting written: {} ({})", CanonBracketSource.hex(wanted), context);
-            return;
-        }
-        logger.error("Writing FocusShiftSetting {} failed: {} ({})", CanonBracketSource.hex(wanted),
-                codeText(code), context);
-        final EdsdkError error = edsdkErrorOrNull(code);
-        if (error != null && isConnectionLost(error)) {
-            handleCameraLost("write FocusShiftSetting -> " + error);
-        }
-        throw new CameraOpException("EDSDK_" + code, "write FocusShiftSetting failed: " + codeText(code)
-                + "; wrote " + CanonBracketSource.hex(wanted) + ", " + context);
     }
 
     /** The focus position, or why it cannot be read; never throws for an EDSDK refusal. */
@@ -2076,6 +2398,9 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
             });
             if (code[0] == OK) {
                 into.put(key, value);
+                if (waited > 0) {
+                    into.put(key + "WaitMs", waited);
+                }
                 return;
             }
             if (waited >= patienceMs) {
@@ -2088,6 +2413,10 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         }
     }
 
+    private static Object positionOrError(final Map<String, Object> result, final String key) {
+        return result.get(key) == null ? result.get(key + "Error") : result.get(key);
+    }
+
     @Override
     public Map<String, Object> captureBracket(final BracketRequest request) throws Exception {
         requireSessionForLens();
@@ -2095,50 +2424,62 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         final Map<String, Object> result = new LinkedHashMap<>();
 
         // The setting first, with the camera still in its ordinary state.
-        final RawProperty previous = readRaw(PROP_FOCUS_SHIFT_SETTING, 0);
-        final boolean readable = previous.code == OK && previous.data.length >= 12;
-        byte[] active = readable ? previous.data : null;
-        boolean settingWritten = false;
-        if (!readable) {
-            if (request.shots != null || request.increment != null) {
-                failIfError(previous.code, previous.stage + " of FocusShiftSetting");
-                throw new CameraOpException("BRACKET_SETTING", "FocusShiftSetting is " + previous.size
-                        + " bytes; cannot set shots or increment in it");
+        final int[] settingCode = new int[1];
+        final BracketSetting found = readBracketSetting(settingCode);
+        if (found == null) {
+            if (request.shots != null || request.increment != null || request.position != null) {
+                failIfError(settingCode[0], "read FocusShiftSetting");
+                throw new CameraOpException("BRACKET_SETTING", "the focus bracketing setting is not readable");
             }
-            logger.warn("Bracket: FocusShiftSetting is not readable ({}); shooting with whatever the camera holds",
-                    codeText(previous.code));
-            result.put("settingError", codeText(previous.code));
-        } else {
-            final byte[] wanted = CanonBracketSource.applyFocusStacking(previous.data,
-                    request.settingChanges());
-            if (!java.util.Arrays.equals(wanted, previous.data)) {
-                writeFocusStacking(wanted, "was " + CanonBracketSource.hex(previous.data));
-                settingWritten = true;
-                active = wanted;
-            }
-            result.put("setting", CanonBracketSource.decodeFocusStacking(active));
-            result.put("settingWritten", settingWritten);
+            logger.warn("Bracket: the bracketing setting is not readable ({}); shooting with whatever the "
+                    + "camera holds", codeText(settingCode[0]));
+            result.put("settingError", codeText(settingCode[0]));
         }
-        final Integer expectedBoxed = active == null ? request.expect
-                : (Integer) CanonBracketSource.decodeFocusStacking(active).get("shootingNumber");
-        final int expected = expectedBoxed == null ? -1 : expectedBoxed;
-        result.put("shots", expectedBoxed);
+        BracketSetting active = found;
 
         final List<Map<String, Object>> frames = new ArrayList<>();
         final List<Map<String, Object>> samples = new ArrayList<>();
         final List<EdsDirectoryItemRef> held = new ArrayList<>();
         final List<Long> heldOfferedMs = new ArrayList<>();
+        int expected = -1;
         try {
+            if (request.position != null) {
+                // The focus position is only available with bracketing off (measured on an R8).
+                final long offStarted = System.nanoTime();
+                active = writeBracketSetting(active, java.util.Collections.singletonMap("focusShiftFunction", 0));
+                final long moveStarted = System.nanoTime();
+                final Map<String, Object> moved = setFocusPosition(request.position, request.approach,
+                        request.overshoot);
+                result.put("startPosition", moved.get("position"));
+                result.put("switchOffMs", (moveStarted - offStarted) / 1_000_000);
+                result.put("startMoveMs", msSince(moveStarted));
+            }
+            if (found != null) {
+                probeFocusPosition(result, "positionBefore", 0);
+                final long onStarted = System.nanoTime();
+                active = writeBracketSetting(active, request.settingChanges());
+                result.put("switchOnMs", msSince(onStarted));
+                result.put("setting", new LinkedHashMap<>(active.fields));
+                result.put("settingSource", active.raw != null ? "struct" : "properties");
+                result.put("settingWritten", active != found);
+                expected = (Integer) active.fields.get("shootingNumber");
+            } else if (request.expect != null) {
+                expected = request.expect;
+            }
+            result.put("shots", expected < 0 ? null : expected);
+            final int expectedFrames = expected;
+
             final HostCapture capture = beginHostCapture(LiveViewMode.OFF, request.saveTo);
             try {
-                probeFocusPosition(result, "positionBefore", 0);
+                if (found == null) {
+                    probeFocusPosition(result, "positionBefore", 0);
+                }
                 logger.info("Bracket: prepared in {} ms; {} frames expected, increment {}, autofocus {}, "
                                 + "save to {}, position before {}", msSince(started),
                         expected < 0 ? "unknown" : String.valueOf(expected),
-                        active == null ? "unknown" : CanonBracketSource.decodeFocusStacking(active).get("stepWidth"),
+                        active == null ? "unknown" : active.fields.get("stepWidth"),
                         request.autoFocus, request.saveTo.name().toLowerCase(),
-                        result.get("positionBefore") == null ? result.get("positionBeforeError")
-                                : result.get("positionBefore"));
+                        positionOrError(result, "positionBefore"));
 
                 final int command = EdsCameraCommand.kEdsCameraCommand_PressShutterButton.value();
                 final int press = (request.autoFocus
@@ -2172,15 +2513,14 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                 long lastActivity = System.nanoTime();
                 int offered = 0;
                 Object lastSample = "";
-                while (expected < 0 || offered < expected) {
+                while (expectedFrames < 0 || offered < expectedFrames) {
                     final EdsDirectoryItemRef item = capture.transfers.poll(
                             request.samplePosition ? 40 : 200, TimeUnit.MILLISECONDS);
                     if (request.samplePosition) {
                         final Map<String, Object> sample = new LinkedHashMap<>();
                         sample.put("ms", msSince(shutterAt));
                         probeFocusPosition(sample, "position", 0);
-                        final Object seen = sample.get("position") == null
-                                ? sample.get("positionError") : sample.get("position");
+                        final Object seen = positionOrError(sample, "position");
                         if (!seen.equals(lastSample)) {
                             lastSample = seen;
                             samples.add(sample);
@@ -2206,7 +2546,7 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                         heldOfferedMs.add(offeredMs);
                     } else {
                         frames.add(downloadBracketFrame(capture, item, request.file(frames.size()), offeredMs,
-                                expected));
+                                expectedFrames));
                     }
                     lastActivity = System.nanoTime();
                 }
@@ -2214,9 +2554,8 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                 while (!held.isEmpty()) {
                     final EdsDirectoryItemRef item = held.remove(0);
                     frames.add(downloadBracketFrame(capture, item, request.file(frames.size()),
-                            heldOfferedMs.remove(0), expected));
+                            heldOfferedMs.remove(0), expectedFrames));
                 }
-                probeFocusPosition(result, "positionAfter", POSITION_AFTER_BRACKET_MS);
             } catch (Exception e) {
                 if (e instanceof InterruptedException) {
                     Thread.currentThread().interrupt();
@@ -2232,20 +2571,32 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                 endHostCapture(capture);
             }
         } finally {
-            if (settingWritten && sessionOpen && cameraRef != null) {
-                // Leave bracketing as it was found: left on, the next takePhotoToFile
-                // or captureStack photo would be a whole bracket.
+            if (found != null && active != found && sessionOpen && cameraRef != null) {
+                // Leave the setting as it was found: left on, the next takePhotoToFile or
+                // captureStack photo would be a whole bracket. With a start position the
+                // caller works with bracketing off, so it is left off.
+                final Map<String, Integer> back = new LinkedHashMap<>();
+                for (String field : request.settingChanges().keySet()) {
+                    back.put(field, (Integer) found.fields.get(field));
+                }
+                if (request.position != null) {
+                    back.put("focusShiftFunction", 0);
+                }
+                final long offStarted = System.nanoTime();
                 try {
-                    commandWhenNotBusy("restore FocusShiftSetting",
-                            () -> writeRawNow(PROP_FOCUS_SHIFT_SETTING, 0, previous.data));
-                    logger.info("FocusShiftSetting restored to {}", CanonBracketSource.hex(previous.data));
+                    writeBracketSetting(active, back);
+                    result.put("restoreMs", msSince(offStarted));
                 } catch (Exception e) {
-                    logger.error("Could not restore FocusShiftSetting to {}: bracketing may still be on",
-                            CanonBracketSource.hex(previous.data), e);
+                    logger.error("Could not restore the bracketing setting to {}: bracketing may still be on",
+                            back, e);
                     result.put("settingRestoreError", String.valueOf(e.getMessage()));
                 }
             }
         }
+        // With bracketing on the position is unavailable, so this is read last.
+        final long afterStarted = System.nanoTime();
+        probeFocusPosition(result, "positionAfter", POSITION_AFTER_BRACKET_MS);
+        result.put("positionAfterMs", msSince(afterStarted));
 
         final long totalMs = msSince(started);
         result.put("frames", frames);
@@ -2256,9 +2607,8 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         result.put("totalMs", totalMs);
         logger.info("Bracket of {} frames{} done in {} ms (burst {} ms); position {} -> {}", frames.size(),
                 expected < 0 || frames.size() == expected ? "" : " (expected " + expected + ")", totalMs,
-                result.get("burstMs"),
-                result.get("positionBefore") == null ? result.get("positionBeforeError") : result.get("positionBefore"),
-                result.get("positionAfter") == null ? result.get("positionAfterError") : result.get("positionAfter"));
+                result.get("burstMs"), positionOrError(result, "positionBefore"),
+                positionOrError(result, "positionAfter"));
         return result;
     }
 

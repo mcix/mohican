@@ -229,8 +229,20 @@ writes a whole 32-byte struct from the defaults above.
 
 ##### The camera's own bracket to a folder (`captureBracket`)
 
-> Experimental: built to find out what the R8 allows. Nothing in this section has been
-> confirmed on a camera yet.
+> Experimental: built to find out what the R8 allows. Measured so far on an R8: the focus
+> position is unavailable while bracketing is on, and the setting was refused until the
+> enable below was added (that fix itself is not yet confirmed on the camera).
+
+The setting is `kEdsPropID_FocusShiftSetting`. Canon's reference (6.16.2) requires an
+enable written before the session opens, as for the focus position; the sdk driver now
+writes it. If the struct is still refused, the single-value properties of EDSDK 13.21.10
+(`0x4f9`-`0x4fe`, listed by Canon for the EOS R8 Mark II only) are tried; `source` in the
+results says which route was used (`struct` or `properties`).
+
+`positionBefore` is read before bracketing is switched on and `positionAfter` after it is
+switched back, because the position is unavailable in between. The result also carries
+`switchOnMs`, `restoreMs`, `positionAfterMs` and, with `position`, `startPosition`,
+`switchOffMs` and `startMoveMs`.
 
 One shutter press with focus bracketing on; the camera steps the lens and shoots the whole
 series, and every frame is downloaded straight into a folder (SaveTo Host, as
@@ -248,6 +260,7 @@ series, and every frame is downloaded straight into a folder (SaveTo Host, as
 | `idleMs` | `3000` | the bracket is taken as over when no new frame came for this long (500-60000) |
 | `holdMs` | `0` | how long the shutter button stays pressed |
 | `samplePosition` | `false` | poll the focus position about every 40 ms while the bracket runs |
+| `position` | none | start position: bracketing is switched off, the lens is moved there (`approach`, `overshoot` as for `setFocusPosition`), then bracketing is switched on. With it, bracketing is left **off** afterwards |
 | `expect` | none | frames to wait for when the camera's setting cannot be read (as on the R8 so far); without it the bracket ends on `idleMs` alone |
 
 Before the shot the setting is merged with: bracketing on, depth compositing off, and
@@ -445,6 +458,28 @@ position and file name. `status` reports `hostCaptureSupported`.
 > Not yet measured on the R8: whether it accepts `SaveTo` Host with `EdsSetCapacity`,
 > whether the lens moves with live view off (`liveView: "off"` assumes it does), and the
 > per-photo times.
+
+##### Faster stacks (optional `captureStack` arguments)
+
+Without any of these, `captureStack` runs exactly as before. With any of them it runs a
+second loop that also reports where each photo's time went.
+
+| arg | default | meaning |
+|---|---|---|
+| `pollMs` | `100` | how often the focus position is read while waiting for the lens to stop (5-1000) |
+| `stillReads` | `3` | equal readings in a row that count as stopped (2-10) |
+| `overlap` | `false` | command the next lens move as soon as the camera offers the photo, and download while the lens travels |
+| `moveAfterShutterMs` | none | command the next lens move this long after the shutter command was accepted, without waiting for the offer. Too short moves the lens during the exposure |
+| `shutter` | as set | `efcs`, `mechanical` or `electronic` for the stack (`kEdsPropID_ShutterType`); restored afterwards. The result then has `shutterType` and `previousShutterType` |
+| `detail` | `false` | run the second loop with every other value at its default, for a baseline with timing detail |
+
+Extra fields per photo: `pressMs` (shutter command accepted), and from the second photo
+on `moveCommandMs` (focus position write accepted), `settleWaitMs` (polling until the
+lens was judged stopped) and `polls`. `focusMs` runs from the move command to the lens
+judged stopped plus `settleMs`; with `overlap` or `moveAfterShutterMs` that span includes
+the previous photo's download, so the per-photo sum is no longer the wall time (use
+`totalMs`). `liveView: move` cannot be combined with these arguments. Not yet measured on
+the R8.
 
 #### Live view
 

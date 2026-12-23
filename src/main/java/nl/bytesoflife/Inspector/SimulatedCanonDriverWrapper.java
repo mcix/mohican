@@ -527,6 +527,10 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         final long totalMs = (System.nanoTime() - started) / 1_000_000;
         logger.info("Simulated stack of {} photos in {} ms", count, totalMs);
         final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        if (request.options.shutterType != null) {
+            result.put("shutterType", request.options.shutterType);
+            result.put("previousShutterType", 0L);
+        }
         result.put("files", files);
         result.put("totalMs", totalMs);
         return result;
@@ -552,6 +556,7 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
 
     private java.util.Map<String, Object> simStackingResult() {
         final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("source", "struct");
         result.put("size", simFocusStacking.length);
         result.put("dataType", 14);
         result.put("hex", CanonBracketSource.hex(simFocusStacking));
@@ -571,6 +576,7 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         final byte[] before = simFocusStacking;
         simFocusStacking = CanonBracketSource.applyFocusStacking(before, changes);
         final java.util.Map<String, Object> result = simStackingResult();
+        result.put("previous", CanonBracketSource.decodeFocusStacking(before));
         result.put("previousHex", CanonBracketSource.hex(before));
         result.put("writtenHex", CanonBracketSource.hex(simFocusStacking));
         return result;
@@ -589,6 +595,10 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         result.put("setting", setting);
         result.put("settingWritten", !java.util.Arrays.equals(active, previous));
         result.put("shots", shots);
+        if (request.position != null) {
+            result.put("startPosition", setFocusPosition(request.position, request.approach, request.overshoot)
+                    .get("position"));
+        }
         result.put("positionBefore", simFocusPosition);
         result.put("pressMs", 0L);
         final java.util.List<java.util.Map<String, Object>> frames = new java.util.ArrayList<>();

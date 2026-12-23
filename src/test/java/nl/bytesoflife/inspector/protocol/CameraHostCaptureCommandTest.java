@@ -149,6 +149,33 @@ class CameraHostCaptureCommandTest {
     }
 
     @Test
+    void captureStackTakesTheSpeedArgumentsAndKeepsItsResult() {
+        final File folder = temp.resolve("fast").toFile();
+        final Map<String, Object> stack = data(run("captureStack",
+                "positions", Arrays.<Object>asList(10, 20, 30), "folder", folder.getPath(),
+                "pollMs", 20, "stillReads", 2, "overlap", true, "moveAfterShutterMs", 150,
+                "shutter", "electronic", "detail", true));
+        assertEquals(3, files(stack).size());
+        assertEquals(20L, ((Number) files(stack).get(1).get("position")).longValue());
+        assertEquals(20L, ((Number) files(stack).get(1).get("reachedPosition")).longValue());
+        assertTrue(new File(folder, "frame_03.jpg").isFile());
+        assertEquals(3L, stack.get("shutterType"));
+
+        final String path = temp.resolve("fastbad").toString();
+        final List<Object> one = Arrays.<Object>asList(5);
+        assertEquals("BAD_REQUEST", run("captureStack", "positions", one, "folder", path, "pollMs", 1).getErrorCode());
+        assertEquals("BAD_REQUEST", run("captureStack", "positions", one, "folder", path, "stillReads", 1)
+                .getErrorCode());
+        assertEquals("BAD_REQUEST", run("captureStack", "positions", one, "folder", path, "shutter", "silent")
+                .getErrorCode());
+        assertEquals("BAD_REQUEST", run("captureStack", "positions", one, "folder", path,
+                "moveAfterShutterMs", 60000).getErrorCode());
+        assertEquals("BAD_REQUEST", run("captureStack", "positions", one, "folder", path,
+                "overlap", true, "liveView", "move").getErrorCode());
+        assertFalse(new File(path).exists());
+    }
+
+    @Test
     void captureStackRejectsBadArguments() {
         final String folder = temp.resolve("bad").toString();
         final List<Object> one = Arrays.<Object>asList(5);

@@ -33,6 +33,16 @@ class FocusMotionTest {
     }
 
     @Test
+    void pollIntervalAndEqualReadingsCanBeChosen() throws Exception {
+        final FocusMotion.Still still = FocusMotion.waitUntilStill(
+                readings(100L, 200L, 400L, 400L, 400L, 999L), 100L, NO_SLEEP, 20, 2,
+                FocusMotion.TIMEOUT_MS, FocusMotion.MIN_WAIT_IF_UNMOVED_MS, FocusMotion.NO_LISTENER);
+        assertEquals(Long.valueOf(400L), still.position);
+        assertFalse(still.timedOut);
+        assertEquals(60, still.elapsedMs); // 4 readings, 3 polls of 20 ms
+    }
+
+    @Test
     void unmovedLensWaitsBeforeBelievingItStopped() throws Exception {
         // The lens has not started yet for a few readings, then moves.
         final FocusMotion.Still still = wait(readings(100L, 100L, 100L, 100L, 150L, 200L, 200L, 200L), 100L);

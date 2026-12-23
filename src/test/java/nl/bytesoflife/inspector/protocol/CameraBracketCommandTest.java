@@ -145,6 +145,22 @@ class CameraBracketCommandTest {
     }
 
     @Test
+    void captureBracketStartsAtAGivenPosition() {
+        data(run("focusInit"));
+        final Map<String, Object> bracket = data(run("captureBracket",
+                "folder", temp.resolve("start").toString(), "shots", 4, "increment", 1,
+                "position", 1_000_000_000L, "approach", "near"));
+        assertEquals(1_000_000_000L, ((Number) bracket.get("startPosition")).longValue());
+        assertEquals(1_000_000_000L, ((Number) bracket.get("positionBefore")).longValue());
+        assertEquals(1_000_300_000L, ((Number) bracket.get("positionAfter")).longValue());
+        assertEquals(4, frames(bracket).size());
+        assertEquals("BAD_REQUEST", run("captureBracket", "folder", temp.resolve("s2").toString(),
+                "position", -5).getErrorCode());
+        assertEquals("BAD_REQUEST", run("captureBracket", "folder", temp.resolve("s2").toString(),
+                "position", 5, "approach", "sideways").getErrorCode());
+    }
+
+    @Test
     void captureBracketUsesTheCamerasSettingWhenNoneIsGiven() {
         data(run("setFocusStacking", "merge", true, "shootingNumber", 3));
         final Map<String, Object> bracket = data(run("captureBracket",

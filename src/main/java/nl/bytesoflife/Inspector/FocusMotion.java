@@ -98,6 +98,19 @@ public final class FocusMotion {
     static Still waitUntilStill(final PositionReader reader, final Long start, final Sleeper sleeper,
                                 final long pollMs, final long timeoutMs, final long minWaitIfUnmovedMs,
                                 final PollListener listener) throws Exception {
+        return waitUntilStill(reader, start, sleeper, pollMs, STILL_READINGS, timeoutMs, minWaitIfUnmovedMs,
+                listener);
+    }
+
+    /**
+     * As {@link #waitUntilStill(PositionReader, Long, Sleeper, long, PollListener)} with
+     * the poll interval and the number of equal readings chosen by the caller.
+     * {@code elapsedMs} counts the sleeps only, not the time the readings took.
+     */
+    public static Still waitUntilStill(final PositionReader reader, final Long start, final Sleeper sleeper,
+                                       final long pollMs, final int stillReadings, final long timeoutMs,
+                                       final long minWaitIfUnmovedMs, final PollListener listener)
+            throws Exception {
         long elapsed = 0;
         Long previous = reader.read();
         listener.onChange(0, previous);
@@ -105,7 +118,7 @@ public final class FocusMotion {
         boolean everReadable = previous != null;
         int same = previous == null ? 0 : 1;
         while (true) {
-            if (same >= STILL_READINGS) {
+            if (same >= stillReadings) {
                 final boolean moved = start == null || !lastReadable.equals(start);
                 if (moved || elapsed >= minWaitIfUnmovedMs) {
                     return new Still(lastReadable, false, true, elapsed);

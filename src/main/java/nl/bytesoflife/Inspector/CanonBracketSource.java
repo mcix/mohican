@@ -81,11 +81,20 @@ public interface CanonBracketSource {
         public final boolean samplePosition;
         /** Frames to wait for when the camera's setting cannot be read, or null. */
         public final Integer expect;
+        /**
+         * Where the bracket starts, or null to start where the lens is. Bracketing is
+         * switched off for the move (the position is unavailable while it is on) and
+         * is left off afterwards.
+         */
+        public final Long position;
+        public final CanonLensControlSource.Approach approach;
+        public final double overshoot;
 
         public BracketRequest(final File folder, final String prefix, final Integer shots, final Integer increment,
                               final CanonHostCaptureSource.SaveTo saveTo, final boolean autoFocus,
                               final long idleMs, final long holdMs, final boolean downloadAfter,
-                              final boolean samplePosition, final Integer expect) {
+                              final boolean samplePosition, final Integer expect, final Long position,
+                              final CanonLensControlSource.Approach approach, final double overshoot) {
             this.folder = folder;
             this.prefix = prefix;
             this.shots = shots;
@@ -97,6 +106,9 @@ public interface CanonBracketSource {
             this.downloadAfter = downloadAfter;
             this.samplePosition = samplePosition;
             this.expect = expect;
+            this.position = position;
+            this.approach = approach;
+            this.overshoot = overshoot;
         }
 
         /** {@code <prefix>NN.jpg}, numbered from 01 in the order the camera offered the frames. */
