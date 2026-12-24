@@ -285,9 +285,19 @@ Result:
 `positionBefore`/`positionAfter` are null with a `...Error` text when the camera will not
 give the focus position; that is not a failure of the op. `offeredMs` is when the camera
 offered the frame, counted from the accepted shutter press. `exifTime` is
-`DateTimeOriginal` with `SubSecTimeOriginal`, or null. `complete` is false when fewer
-frames came than the setting asked for (the lens reached the far end, or `idleMs` was too
-short). With `position`, `startMoves` lists each lens move of the start with its
+`DateTimeOriginal` with `SubSecTimeOriginal`, or null.
+
+**A result is a whole stack.** When the frame count is known (`shots`, the camera's
+setting, or `expect`), a result always has exactly that many frames, so `complete` is
+true; fewer fail with `BRACKET_INCOMPLETE` (the lens reached the far end, or `idleMs` was
+too short). The frames are in the order the camera offered them, and their EXIF times
+must not go backwards, else the op fails with `BRACKET_ORDER`. `orderChecked` is true
+when every frame had an EXIF time; false means the order rests on the offer order alone.
+After either error the files already written stay on disk and are not a usable stack.
+With `position` and an `approach` other than `none`, the lens edges must be registered
+(`focusInit`), else `FOCUS_NOT_INITIALISED`. `download: after` holds back at most 8
+frames and then fetches the oldest for each new one: an R8 stops its burst at 19
+undelivered frames. With `position`, `startMoves` lists each lens move of the start with its
 `settleMs`, `timedOut` and `readable`. A failure names the frame:
 `bracket frame 4 of 10: ...`.
 
@@ -307,6 +317,15 @@ The result also has `positionSource`, `plateaus`, `positionReads`, and
 readings, `ms` counted from the accepted shutter press (negative before it). A download
 keeps the camera connection busy and leaves a gap in the readings, so use
 `download: after` with it.
+
+#### Shutter mode (`getShutter`, `setShutter`)
+
+| op | args | result |
+|---|---|---|
+| `getShutter` | none | `shutter` (`efcs`, `mechanical`, `electronic`, or null for a value Canon does not list), `shutterType` (`kEdsPropID_ShutterType`: 0, 2, 3) |
+| `setShutter` | `shutter` | the same after the write, plus `previousShutterType`. Read back; `SHUTTER_NOT_SET` if the camera kept its old value |
+
+The setting stays until changed; `captureBracket` does not touch it.
 
 #### Raw EDSDK access (`getProperty`, `setProperty`, `sendCommand`)
 

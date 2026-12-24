@@ -598,6 +598,10 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         result.put("settingWritten", !java.util.Arrays.equals(active, previous));
         result.put("shots", shots);
         if (request.position != null) {
+            if (request.approach != CanonLensControlSource.Approach.NONE && !simFocusInitialised) {
+                throw new CameraOpException("FOCUS_NOT_INITIALISED", "the lens edges are not registered: "
+                        + "run focusInit first, or pass approach none");
+            }
             final java.util.Map<String, Object> moved = setFocusPosition(request.position, request.approach,
                     request.overshoot);
             result.put("startPosition", moved.get("position"));
@@ -633,6 +637,7 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         }
         result.put("burstMs", (System.nanoTime() - started) / 1_000_000);
         result.put("positionAfter", simFocusPosition);
+        result.put("orderChecked", CanonBracketSource.checkFrames(frames, shots));
         result.put("frames", frames);
         result.put("complete", true);
         if (request.samplePosition) {
@@ -694,6 +699,25 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         result.put("hex", CanonBracketSource.hex(data));
         return result;
     }
+
+    @Override
+    public synchronized java.util.Map<String, Object> getShutter() {
+        final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("shutter", CanonBracketSource.shutterName(simShutterType));
+        result.put("shutterType", simShutterType);
+        return result;
+    }
+
+    @Override
+    public synchronized java.util.Map<String, Object> setShutter(final long shutterType) {
+        final long previous = simShutterType;
+        simShutterType = shutterType;
+        final java.util.Map<String, Object> result = getShutter();
+        result.put("previousShutterType", previous);
+        return result;
+    }
+
+    private long simShutterType = 0;
 
     @Override
     public synchronized java.util.Map<String, Object> sendStatusCommand(final long command, final int param) {

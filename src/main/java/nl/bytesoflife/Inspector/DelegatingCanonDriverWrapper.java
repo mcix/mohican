@@ -390,6 +390,16 @@ public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface
     }
 
     @Override
+    public java.util.Map<String, Object> getShutter() throws Exception {
+        return bracketTarget().getShutter();
+    }
+
+    @Override
+    public java.util.Map<String, Object> setShutter(final long shutterType) throws Exception {
+        return bracketTarget().setShutter(shutterType);
+    }
+
+    @Override
     public byte[] nextLiveViewFrame() {
         try {
             return liveViewTarget().nextLiveViewFrame();

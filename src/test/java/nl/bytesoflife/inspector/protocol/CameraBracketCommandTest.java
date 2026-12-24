@@ -161,6 +161,51 @@ class CameraBracketCommandTest {
     }
 
     @Test
+    void captureBracketNeedsRegisteredEdgesForAnApproach() {
+        final String folder = temp.resolve("noinit").toString();
+        assertEquals("FOCUS_NOT_INITIALISED", run("captureBracket", "folder", folder, "shots", 3,
+                "position", 1_000_000_000L).getErrorCode());
+        final Map<String, Object> bracket = data(run("captureBracket", "folder", folder, "shots", 3,
+                "position", 1_000_000_000L, "approach", "none"));
+        assertEquals(3, frames(bracket).size());
+        // Simulated photos carry no EXIF time, so the order cannot be checked there.
+        assertEquals(false, bracket.get("orderChecked"));
+    }
+
+    @Test
+    void aShortOrShuffledBracketIsAnErrorNotAResult() {
+        final java.util.List<Map<String, Object>> frames = new java.util.ArrayList<>();
+        for (String time : new String[] {"2026:12:24 10:00:00.10", "2026:12:24 10:00:00.10",
+                "2026:12:24 10:00:00.19"}) {
+            final Map<String, Object> frame = new java.util.LinkedHashMap<>();
+            frame.put("exifTime", time);
+            frames.add(frame);
+        }
+        assertTrue(nl.bytesoflife.inspector.CanonBracketSource.checkFrames(frames, 3));
+        assertEquals("BRACKET_INCOMPLETE", org.junit.jupiter.api.Assertions.assertThrows(
+                nl.bytesoflife.inspector.CameraOpException.class,
+                () -> nl.bytesoflife.inspector.CanonBracketSource.checkFrames(frames, 33)).getCode());
+        frames.get(2).put("exifTime", "2026:12:24 10:00:00.05");
+        assertEquals("BRACKET_ORDER", org.junit.jupiter.api.Assertions.assertThrows(
+                nl.bytesoflife.inspector.CameraOpException.class,
+                () -> nl.bytesoflife.inspector.CanonBracketSource.checkFrames(frames, 3)).getCode());
+        frames.get(2).put("exifTime", null);
+        assertEquals(false, nl.bytesoflife.inspector.CanonBracketSource.checkFrames(frames, 3));
+    }
+
+    @Test
+    void shutterModeCanBeReadAndSet() {
+        assertEquals("efcs", data(run("getShutter")).get("shutter"));
+        final Map<String, Object> set = data(run("setShutter", "shutter", "electronic"));
+        assertEquals("electronic", set.get("shutter"));
+        assertEquals(3L, ((Number) set.get("shutterType")).longValue());
+        assertEquals(0L, ((Number) set.get("previousShutterType")).longValue());
+        assertEquals("electronic", data(run("getShutter")).get("shutter"));
+        assertEquals("BAD_REQUEST", run("setShutter", "shutter", "silent").getErrorCode());
+        assertEquals("BAD_REQUEST", run("setShutter").getErrorCode());
+    }
+
+    @Test
     void captureBracketUsesTheCamerasSettingWhenNoneIsGiven() {
         data(run("setFocusStacking", "merge", true, "shootingNumber", 3));
         final Map<String, Object> bracket = data(run("captureBracket",

@@ -2257,6 +2257,39 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
     }
 
     @Override
+    public Map<String, Object> getShutter() throws Exception {
+        requireSessionForLens();
+        final long type = readUInt32(PROP_SHUTTER_TYPE, "read ShutterType");
+        final Map<String, Object> result = new LinkedHashMap<>();
+        result.put("shutter", CanonBracketSource.shutterName(type));
+        result.put("shutterType", type);
+        return result;
+    }
+
+    @Override
+    public Map<String, Object> setShutter(final long shutterType) throws Exception {
+        requireSessionForLens();
+        final long previous = readUInt32(PROP_SHUTTER_TYPE, "read ShutterType");
+        if (previous != shutterType) {
+            commandWhenNotBusy("set ShutterType " + shutterType,
+                    () -> writeUInt32Now(PROP_SHUTTER_TYPE, shutterType));
+        }
+        // Read back: a camera may accept a value its mode does not allow and keep the old one.
+        final Map<String, Object> result = getShutter();
+        result.put("previousShutterType", previous);
+        final long now = (Long) result.get("shutterType");
+        if (now != shutterType) {
+            throw new CameraOpException("SHUTTER_NOT_SET", "the camera accepted ShutterType " + shutterType
+                    + " but still reports " + now);
+        }
+        logger.info("ShutterType {} -> {}", previous, now);
+        return result;
+    }
+
+    /** Frames held back with {@code download: after}; an R8 stops its burst at 19 undelivered frames. */
+    private static final int BRACKET_HELD_LIMIT = 8;
+
+    @Override
     public Map<String, Object> sendStatusCommand(final long command, final int param) throws Exception {
         requireSessionForLens();
         final int code = submit(() -> CanonFactory.edsdkLibrary()
@@ -2488,6 +2521,12 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         int expected = -1;
         try {
             if (request.position != null) {
+                if (request.approach != Approach.NONE && !focusInitialised) {
+                    // Without registered edges the approach is a drive to the lens edge, and waits
+                    // of 34 s were seen in that state on an R8.
+                    throw new CameraOpException("FOCUS_NOT_INITIALISED", "the lens edges are not registered: "
+                            + "run focusInit first, or pass approach none");
+                }
                 // The focus position is only available with bracketing off (measured on an R8).
                 final long offStarted = System.nanoTime();
                 active = writeBracketSetting(active, java.util.Collections.singletonMap("focusShiftFunction", 0));
@@ -2605,6 +2644,11 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                     if (request.downloadAfter) {
                         held.add(item);
                         heldOfferedMs.add(offeredMs);
+                        if (held.size() > BRACKET_HELD_LIMIT) {
+                            // The camera stops shooting when too many frames wait; fetch the oldest.
+                            frames.add(downloadBracketFrame(capture, held.remove(0), request.file(frames.size()),
+                                    heldOfferedMs.remove(0), expectedFrames));
+                        }
                     } else {
                         frames.add(downloadBracketFrame(capture, item, request.file(frames.size()), offeredMs,
                                 expectedFrames));
@@ -2704,6 +2748,16 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
             logger.info("Bracket: {} position readings, {} plateaus for {} frames, frame positions {}",
                     samples.size(), derived.plateaus, frames.size(), derived.source);
         }
+        final boolean orderChecked;
+        try {
+            orderChecked = CanonBracketSource.checkFrames(frames, expected);
+        } catch (CameraOpException e) {
+            logger.error("Bracket refused: {} (position {} -> {}, burst {} ms)", e.getMessage(),
+                    positionOrError(result, "positionBefore"), positionOrError(result, "positionAfter"),
+                    result.get("burstMs"));
+            throw e;
+        }
+        result.put("orderChecked", orderChecked);
         result.put("frames", frames);
         result.put("complete", expected < 0 ? null : frames.size() == expected);
         result.put("totalMs", totalMs);

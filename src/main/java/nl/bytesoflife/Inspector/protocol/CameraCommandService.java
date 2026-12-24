@@ -424,6 +424,19 @@ public class CameraCommandService {
                 return CameraResult.ok(id, op, activeDriverId(),
                         bracket().sendCommand(requireCode(c, "command"), (int) optionalCode(c, "param", 0)));
 
+            case "getShutter":
+                return CameraResult.ok(id, op, activeDriverId(), bracket().getShutter());
+
+            case "setShutter": {
+                final String shutter = c.getString("shutter");
+                final Long type = CanonBracketSource.shutterType(shutter);
+                if (type == null) {
+                    throw new IllegalArgumentException("'shutter' must be efcs, mechanical or electronic, got: "
+                            + shutter);
+                }
+                return CameraResult.ok(id, op, activeDriverId(), bracket().setShutter(type));
+            }
+
             case "sendStatusCommand":
                 return CameraResult.ok(id, op, activeDriverId(),
                         bracket().sendStatusCommand(requireCode(c, "command"), (int) optionalCode(c, "param", 0)));

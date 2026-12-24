@@ -60,6 +60,66 @@ public interface CanonBracketSource {
     /** Raw {@code EdsSendStatusCommand} (UI lock and unlock). */
     Map<String, Object> sendStatusCommand(long command, int param) throws Exception;
 
+    /** {@code kEdsPropID_ShutterType} values by the name the protocol uses. */
+    String[][] SHUTTER_NAMES = {{"0", "efcs"}, {"2", "mechanical"}, {"3", "electronic"}};
+
+    /** The protocol name of a ShutterType value, or null for one Canon's reference does not list. */
+    static String shutterName(final long type) {
+        for (String[] pair : SHUTTER_NAMES) {
+            if (Long.parseLong(pair[0]) == type) {
+                return pair[1];
+            }
+        }
+        return null;
+    }
+
+    /** The ShutterType value of a protocol name, or null. */
+    static Long shutterType(final String name) {
+        for (String[] pair : SHUTTER_NAMES) {
+            if (name != null && pair[1].equals(name.trim().toLowerCase())) {
+                return Long.parseLong(pair[0]);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * What the frames of a bracket must satisfy before the result is handed out: as
+     * many as asked for, and in exposure order by their EXIF times. A short or
+     * shuffled stack fails; it is never returned as a result.
+     *
+     * @param expected frames asked for, or negative when unknown (nothing is checked then)
+     * @return true when every frame had an EXIF time, so the order was checked
+     */
+    static boolean checkFrames(final java.util.List<Map<String, Object>> frames, final int expected) {
+        if (expected >= 0 && frames.size() != expected) {
+            throw new CameraOpException("BRACKET_INCOMPLETE", "the camera delivered " + frames.size() + " of "
+                    + expected + " frames; the files written are not a usable stack");
+        }
+        boolean checked = !frames.isEmpty();
+        String previous = null;
+        for (int i = 0; i < frames.size(); i++) {
+            final String time = (String) frames.get(i).get("exifTime");
+            if (time == null) {
+                checked = false;
+                previous = null;
+                continue;
+            }
+            if (previous != null && time.compareTo(previous) < 0) {
+                throw new CameraOpException("BRACKET_ORDER", "frame " + (i + 1) + " was taken at " + time
+                        + ", before frame " + i + " (" + previous + "): the frames are not in exposure order");
+            }
+            previous = time;
+        }
+        return checked;
+    }
+
+    /** {@code {shutter, shutterType}}: the camera's shutter mode. */
+    Map<String, Object> getShutter() throws Exception;
+
+    /** Sets the shutter mode; {@code {shutter, shutterType, previousShutterType}}. */
+    Map<String, Object> setShutter(long shutterType) throws Exception;
+
     /** One {@code captureBracket}. */
     final class BracketRequest {
         public final File folder;
