@@ -701,6 +701,22 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
     }
 
     @Override
+    public synchronized java.util.Map<String, Object> getLevel() {
+        // A camera hanging slightly turned: roll 0.47, pitch -0.12 degrees.
+        final java.nio.ByteBuffer pos = java.nio.ByteBuffer.allocate(CanonBracketSource.CAMERA_POS_SIZE)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        pos.putInt(2).putInt(0).putInt(47).putInt(-12);
+        final java.util.Map<String, Object> result = CanonBracketSource.decodeLevel(pos.array());
+        result.put("startedLiveView", false);
+        result.put("startedLevel", !simLevelOn);
+        result.put("ms", 0L);
+        simLevelOn = true;
+        return result;
+    }
+
+    private boolean simLevelOn = false;
+
+    @Override
     public synchronized java.util.Map<String, Object> getShutter() {
         final java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
         result.put("shutter", CanonBracketSource.shutterName(simShutterType));

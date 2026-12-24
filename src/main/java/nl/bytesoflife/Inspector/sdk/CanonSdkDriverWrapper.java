@@ -1035,6 +1035,8 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
             {(int) PROP_FOCUS_SHIFT_SETTING, 0x707571DF},
             // 6.24.2 "Shutter mode".
             {PROP_SHUTTER_TYPE, 0x4C157D57},
+            // 6.12.2 "GetAngleInformation": the electronic level on live-view images.
+            {(int) PROP_EVF_ROLLING_PITCHING, 0x5B3740D},
     };
 
     /**
@@ -1219,6 +1221,8 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                 return "FocusPosition";
             case (int) PROP_FOCUS_SHIFT_SETTING:
                 return "FocusShiftSetting";
+            case (int) PROP_EVF_ROLLING_PITCHING:
+                return "Evf_RollingPitching";
             case PROP_SHUTTER_TYPE:
                 return "ShutterType";
             default:
@@ -2254,6 +2258,151 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         result.put("command", String.format("0x%08X", command));
         result.put("param", param);
         return result;
+    }
+
+    // --- electronic level --------------------------------------------------
+
+    /** {@code kEdsCameraCommand_RequestRollPitchLevel}: param 0 starts the angle output, 1 stops it. */
+    private static final int COMMAND_ROLL_PITCH_LEVEL = 0x109;
+    /** The level output, and live view if it was started for it, stop this long after the last getLevel. */
+    private static final long LEVEL_IDLE_MS = 10_000;
+    /** How long one getLevel waits for a live-view frame that carries angles. */
+    private static final long LEVEL_WAIT_MS = 4_000;
+
+    private final Object levelLock = new Object();
+    /** The start command was sent and no stop since. */
+    private boolean levelOutputOn = false;
+    /** getLevel holds a live-view consumer of its own. */
+    private boolean levelHoldsLiveView = false;
+    private long levelLastAskedNanos = 0;
+    private boolean levelWatchScheduled = false;
+
+    @Override
+    public Map<String, Object> getLevel() throws Exception {
+        requireSessionForLens();
+        final long started = System.nanoTime();
+        synchronized (levelLock) {
+            if (liveViewHold) {
+                throw new CameraOpException("CAMERA_BUSY", "a capture has live view switched off; "
+                        + "the level is read from live view");
+            }
+            levelLastAskedNanos = started;
+            if (levelHoldsLiveView && liveViewConsumers.get() <= 0) {
+                // The session was reopened in between: the hold and the output are gone.
+                levelHoldsLiveView = false;
+                levelOutputOn = false;
+            }
+            boolean startedLiveView = false;
+            if (!levelHoldsLiveView) {
+                startedLiveView = !liveViewRunning;
+                acquireLiveView();
+                levelHoldsLiveView = true;
+            }
+            if (!levelWatchScheduled) {
+                levelWatchScheduled = true;
+                LINGER.schedule(this::stopLevelWhenIdle, 1000, TimeUnit.MILLISECONDS);
+            }
+            boolean startedLevel = false;
+            byte[] data = null;
+            int code = OK;
+            while (true) {
+                if (!levelOutputOn) {
+                    commandWhenNotBusy("start level output", () -> CanonFactory.edsdkLibrary()
+                            .EdsSendCommand(cameraRef, COMMAND_ROLL_PITCH_LEVEL, 0));
+                    levelOutputOn = true;
+                    startedLevel = true;
+                    logger.info("Level output started");
+                }
+                final int[] codeOut = new int[1];
+                try {
+                    data = liveViewRunning ? submit(() -> readLevelNow(codeOut)) : null;
+                    code = liveViewRunning ? codeOut[0] : EdsdkError.EDS_ERR_OBJECT_NOTREADY.value();
+                } catch (Exception e) {
+                    // No frame yet: live view takes about 2 s to give its first one.
+                    code = codeOf(e);
+                    if (code < 0) {
+                        throw e;
+                    }
+                    data = null;
+                }
+                final boolean stopped = data != null && data.length >= 4
+                        && java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(0) == 1;
+                final boolean refused = data == null && code != EdsdkError.EDS_ERR_OBJECT_NOTREADY.value();
+                if ((stopped || refused) && !startedLevel) {
+                    // Live view was restarted (a photo was taken) and the camera dropped the output.
+                    levelOutputOn = false;
+                    continue;
+                }
+                final boolean detecting = data != null && data.length >= 4
+                        && java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(0) == 2;
+                // Right after a start the first frames have no angles yet; give those a moment.
+                if (detecting || (data != null && !startedLevel && !startedLiveView)
+                        || msSince(started) >= LEVEL_WAIT_MS) {
+                    break;
+                }
+                Thread.sleep(50);
+            }
+            if (data == null) {
+                failIfError(code, "read the level from a live-view frame");
+                throw new CameraOpException("NO_LIVE_VIEW", "no live-view frame within " + LEVEL_WAIT_MS + " ms");
+            }
+            final Map<String, Object> result = CanonBracketSource.decodeLevel(data);
+            result.put("startedLiveView", startedLiveView);
+            result.put("startedLevel", startedLevel);
+            result.put("ms", msSince(started));
+            return result;
+        }
+    }
+
+    /** One live-view frame's {@code EdsCameraPos} bytes; must already be on the EDSDK thread. */
+    private byte[] readLevelNow(final int[] codeOut) {
+        final EdsdkLibrary lib = CanonFactory.edsdkLibrary();
+        try (LiveViewReference lv = CanonFactory.liveViewLogic().getLiveViewImageReference(cameraRef)) {
+            final IntByReference type = new IntByReference();
+            final IntByReference size = new IntByReference();
+            // The size the DLL holds may differ from the header this was written against.
+            int bytes = CanonBracketSource.CAMERA_POS_SIZE;
+            if (lib.EdsGetPropertySize(lv.getImageRef().getValue(), (int) PROP_EVF_ROLLING_PITCHING, 0, type, size)
+                    == OK && size.getValue() > 0 && size.getValue() <= 1024) {
+                bytes = size.getValue();
+            }
+            final Memory memory = new Memory(bytes);
+            memory.clear();
+            codeOut[0] = lib.EdsGetPropertyData(lv.getImageRef().getValue(), (int) PROP_EVF_ROLLING_PITCHING, 0,
+                    bytes, memory);
+            return codeOut[0] == OK ? memory.getByteArray(0, bytes) : null;
+        }
+    }
+
+    /** Runs every second while the level is in use; stops the output once nobody asks any more. */
+    private void stopLevelWhenIdle() {
+        try {
+            synchronized (levelLock) {
+                final boolean idle = msSince(levelLastAskedNanos) >= LEVEL_IDLE_MS;
+                if (!idle && sessionOpen) {
+                    LINGER.schedule(this::stopLevelWhenIdle, 1000, TimeUnit.MILLISECONDS);
+                    return;
+                }
+                levelWatchScheduled = false;
+                if (levelOutputOn && sessionOpen && cameraRef != null && !liveViewHold) {
+                    try {
+                        final int code = submit(() -> CanonFactory.edsdkLibrary()
+                                .EdsSendCommand(cameraRef, COMMAND_ROLL_PITCH_LEVEL, 1));
+                        logger.info("Level output stopped after {} s without getLevel: {}", LEVEL_IDLE_MS / 1000,
+                                codeText(code));
+                    } catch (Exception e) {
+                        logger.warn("Could not stop the level output", e);
+                    }
+                }
+                levelOutputOn = false;
+                if (levelHoldsLiveView) {
+                    levelHoldsLiveView = false;
+                    releaseLiveView();
+                }
+            }
+        } catch (RuntimeException e) {
+            logger.warn("Level watch failed", e);
+        }
     }
 
     @Override

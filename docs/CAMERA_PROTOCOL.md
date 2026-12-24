@@ -318,6 +318,32 @@ readings, `ms` counted from the accepted shutter press (negative before it). A d
 keeps the camera connection busy and leaves a gap in the readings, so use
 `download: after` with it.
 
+#### Electronic level (`getLevel`)
+
+`getLevel {}` reads the camera body's level from a fresh live-view frame
+(`kEdsPropID_Evf_RollingPitching`):
+
+```json
+{ "status": 2, "statusText": "detecting", "position": 0, "positionText": "horizontal",
+  "rolling": 47, "pitching": -12, "rollDeg": 0.47, "pitchDeg": -0.12,
+  "startedLiveView": false, "startedLevel": false, "ms": 35 }
+```
+
+- `status`: 0 starting, 1 stopped, 2 detecting (angles valid). `position`: 0 horizontal,
+  1 grip on bottom, 2 grip on top, 3 unable to determine, 4 upside-down.
+- `rolling`/`pitching` are in 1/100 degree as the camera gives them. Canon calls them a
+  reference value, not a guaranteed one.
+- The op starts live view (`startedLiveView`) and the camera's level output
+  (`startedLevel`) when needed; that first call waits up to 4 s for a frame with angles.
+  Both stop by themselves 10 s after the last `getLevel`. After a photo restarted live
+  view, the output is started again on the next call.
+- While a capture has live view switched off (`takePhotoToFile`, `captureStack`,
+  `captureBracket` without `liveView: keep`) the op fails with `CAMERA_BUSY`.
+- `size` and `hex` appear only when the camera's data is not the 16 bytes of
+  `EdsCameraPos`.
+
+Not yet measured on the R8, in particular with the lens pointing straight down.
+
 #### Shutter mode (`getShutter`, `setShutter`)
 
 | op | args | result |

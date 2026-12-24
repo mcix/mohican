@@ -424,6 +424,9 @@ public class CameraCommandService {
                 return CameraResult.ok(id, op, activeDriverId(),
                         bracket().sendCommand(requireCode(c, "command"), (int) optionalCode(c, "param", 0)));
 
+            case "getLevel":
+                return CameraResult.ok(id, op, activeDriverId(), bracket().getLevel());
+
             case "getShutter":
                 return CameraResult.ok(id, op, activeDriverId(), bracket().getShutter());
 

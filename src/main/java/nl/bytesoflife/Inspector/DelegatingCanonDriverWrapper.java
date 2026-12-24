@@ -390,6 +390,11 @@ public class DelegatingCanonDriverWrapper implements CanonDriverWrapperInterface
     }
 
     @Override
+    public java.util.Map<String, Object> getLevel() throws Exception {
+        return bracketTarget().getLevel();
+    }
+
+    @Override
     public java.util.Map<String, Object> getShutter() throws Exception {
         return bracketTarget().getShutter();
     }

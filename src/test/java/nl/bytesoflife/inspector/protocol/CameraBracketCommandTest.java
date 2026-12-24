@@ -194,6 +194,28 @@ class CameraBracketCommandTest {
     }
 
     @Test
+    void getLevelGivesRollAndPitchInDegrees() {
+        final Map<String, Object> level = data(run("getLevel"));
+        assertEquals(2, ((Number) level.get("status")).intValue());
+        assertEquals("detecting", level.get("statusText"));
+        assertEquals(47, ((Number) level.get("rolling")).intValue());
+        assertEquals(0.47, ((Number) level.get("rollDeg")).doubleValue(), 1e-9);
+        assertEquals(-0.12, ((Number) level.get("pitchDeg")).doubleValue(), 1e-9);
+        assertEquals(true, level.get("startedLevel"));
+        assertEquals(false, data(run("getLevel")).get("startedLevel"));
+        assertFalse(level.containsKey("hex"));
+
+        // A DLL with another struct size: the raw bytes come along.
+        final Map<String, Object> odd = nl.bytesoflife.inspector.CanonBracketSource.decodeLevel(
+                new byte[] {2, 0, 0, 0, 3, 0, 0, 0, (byte) 0xF4, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF});
+        assertEquals(12, odd.get("size"));
+        assertEquals("unable to determine", odd.get("positionText"));
+        assertEquals(-0.12, ((Number) odd.get("rollDeg")).doubleValue(), 1e-9);
+        assertEquals(null, odd.get("pitchDeg"));
+        assertTrue(odd.containsKey("hex"));
+    }
+
+    @Test
     void shutterModeCanBeReadAndSet() {
         assertEquals("efcs", data(run("getShutter")).get("shutter"));
         final Map<String, Object> set = data(run("setShutter", "shutter", "electronic"));

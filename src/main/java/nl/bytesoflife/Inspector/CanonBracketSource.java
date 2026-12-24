@@ -114,6 +114,51 @@ public interface CanonBracketSource {
         return checked;
     }
 
+    /** {@code kEdsPropID_Evf_RollingPitching}: posture and angle of the camera body, on a live-view image. */
+    long PROP_EVF_ROLLING_PITCHING = 0x01000544L;
+
+    /** {@code sizeof(EdsCameraPos)}: status, position, rolling, pitching as four Int32. */
+    int CAMERA_POS_SIZE = 16;
+
+    /**
+     * Decodes an {@code EdsCameraPos}: {@code {status, statusText, position,
+     * positionText, rolling, pitching, rollDeg, pitchDeg}}, angles in 1/100 degree
+     * and in degrees. Data of another size than 16 bytes is returned as {@code hex}
+     * (with {@code size}) next to whatever fields fit.
+     */
+    static Map<String, Object> decodeLevel(final byte[] data) {
+        final Map<String, Object> level = new LinkedHashMap<>();
+        final ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        final Integer status = data.length >= 4 ? buffer.getInt(0) : null;
+        final Integer position = data.length >= 8 ? buffer.getInt(4) : null;
+        final Integer rolling = data.length >= 12 ? buffer.getInt(8) : null;
+        final Integer pitching = data.length >= 16 ? buffer.getInt(12) : null;
+        level.put("status", status);
+        level.put("statusText", status == null ? null : status == 0 ? "starting" : status == 1 ? "stopped"
+                : status == 2 ? "detecting" : "unknown");
+        level.put("position", position);
+        level.put("positionText", position == null ? null : position == 0 ? "horizontal"
+                : position == 1 ? "grip on bottom" : position == 2 ? "grip on top"
+                : position == 3 ? "unable to determine" : position == 4 ? "upside-down" : "unknown");
+        level.put("rolling", rolling);
+        level.put("pitching", pitching);
+        level.put("rollDeg", rolling == null ? null : rolling / 100.0);
+        level.put("pitchDeg", pitching == null ? null : pitching / 100.0);
+        if (data.length != CAMERA_POS_SIZE) {
+            level.put("size", data.length);
+            level.put("hex", hex(data));
+        }
+        return level;
+    }
+
+    /**
+     * The camera's electronic level, read from a fresh live-view frame:
+     * {@link #decodeLevel} plus {@code startedLiveView}, {@code startedLevel} and
+     * {@code ms}. Starts live view and the level output when needed; both stop by
+     * themselves some seconds after the last call.
+     */
+    Map<String, Object> getLevel() throws Exception;
+
     /** {@code {shutter, shutterType}}: the camera's shutter mode. */
     Map<String, Object> getShutter() throws Exception;
 
