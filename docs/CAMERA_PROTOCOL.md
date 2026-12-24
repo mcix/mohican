@@ -116,6 +116,13 @@ On failure `ok` is `false`, `data` is null, and `errorCode` is one of:
 | `IMAGE_UNAVAILABLE` | the file could not be read off the card |
 | `EDSDK_<n>` | the camera returned EDSDK error `<n>` |
 | `NO_SESSION` | no camera session could be opened (lens ops) |
+| `NO_TRANSFER` | the camera did not offer a photo for transfer after the shutter command |
+| `BRACKET_INCOMPLETE` / `BRACKET_ORDER` | `captureBracket` got fewer frames than asked for, or frames out of exposure order |
+| `BRACKET_SETTING` | the focus bracketing setting is not readable |
+| `FOCUS_NOT_INITIALISED` | `captureBracket` with a start position and an approach, but the lens edges are not registered |
+| `SHUTTER_NOT_SET` | `setShutter`: the camera kept its old value |
+| `CAMERA_BUSY` | `getLevel` while a capture has live view switched off |
+| `NO_LIVE_VIEW` | `getLevel` got no live-view frame |
 | `CAMERA_ERROR` | anything else; see `errorMessage` |
 
 A non-zero EDSDK code is reported as a **failed** result, not a successful one carrying
@@ -229,12 +236,17 @@ writes a whole 32-byte struct from the defaults above.
 
 ##### The camera's own bracket to a folder (`captureBracket`)
 
-> Experimental: built to find out what the R8 allows. Measured so far on an R8: the focus
-> position is unavailable while bracketing is on, and the setting was refused until the
-> enable below was added (that fix itself is not yet confirmed on the camera).
+> Measured on an R8 with the RF 100 mm macro (EDSDK 13.18): with the enable below the
+> setting is readable and writable from the PC, as the struct. The focus position is
+> unavailable while bracketing is on. With the lens on AF the lens steps from the start
+> position towards far; 33 frames at increment 1 take about 3 s of lens motion and about
+> 5.4 s for the whole op. The step is not constant between runs (about 1.6-2.1 million
+> position units per frame at increment 1), so use `startPosition` and `positionAfter`
+> of each run rather than a fixed step. On MF the bracket is a plain burst: the lens does
+> not move.
 
 The setting is `kEdsPropID_FocusShiftSetting`. Canon's reference (6.16.2) requires an
-enable written before the session opens, as for the focus position; the sdk driver now
+enable written before the session opens, as for the focus position; the sdk driver
 writes it. If the struct is still refused, the single-value properties of EDSDK 13.21.10
 (`0x4f9`-`0x4fe`, listed by Canon for the EOS R8 Mark II only) are tried; `source` in the
 results says which route was used (`struct` or `properties`).
@@ -262,7 +274,7 @@ series, and every frame is downloaded straight into a folder (SaveTo Host, as
 | `samplePosition` | `false` | read the focus position continuously while the bracket runs, and give every frame a `position` (below) |
 | `sampleMs` | `10` | pause between two readings (0-1000); the reading itself comes on top |
 | `position` | none | start position: bracketing is switched off, the lens is moved there (`approach`, `overshoot` as for `setFocusPosition`), then bracketing is switched on. With it, bracketing is left **off** afterwards |
-| `expect` | none | frames to wait for when the camera's setting cannot be read (as on the R8 so far); without it the bracket ends on `idleMs` alone |
+| `expect` | none | frames to wait for when the camera's setting cannot be read (not needed on the R8); without it the bracket ends on `idleMs` alone |
 
 Before the shot the setting is merged with: bracketing on, depth compositing off, and
 `shots`/`increment` if given. If that changes anything it is written, and **written back as
@@ -297,7 +309,7 @@ After either error the files already written stay on disk and are not a usable s
 With `position` and an `approach` other than `none`, the lens edges must be registered
 (`focusInit`), else `FOCUS_NOT_INITIALISED`. `download: after` holds back at most 8
 frames and then fetches the oldest for each new one: an R8 stops its burst at 19
-undelivered frames. With `position`, `startMoves` lists each lens move of the start with its
+undelivered frames (that limit of 8 is simulator only so far). With `position`, `startMoves` lists each lens move of the start with its
 `settleMs`, `timedOut` and `readable`. A failure names the frame:
 `bracket frame 4 of 10: ...`.
 
@@ -314,7 +326,9 @@ so it is derived from the readings; every frame gets `position` and `positionSou
 
 The result also has `positionSource`, `plateaus`, `positionReads`, and
 `positionSamples`: `[{ms, untilMs, reads, position}]`, one entry per run of equal
-readings, `ms` counted from the accepted shutter press (negative before it). A download
+readings, `ms` counted from the accepted shutter press (negative before it). On the R8
+this is not usable: the camera gives a new position reading only about every 120 ms
+while the frames are 90 ms apart, so every run came out as `interpolated` and wrong. A download
 keeps the camera connection busy and leaves a gap in the readings, so use
 `download: after` with it.
 
@@ -342,9 +356,12 @@ keeps the camera connection busy and leaves a gap in the readings, so use
 - `size` and `hex` appear only when the camera's data is not the 16 bytes of
   `EdsCameraPos`.
 
-Not yet measured on the R8, in particular with the lens pointing straight down.
+Simulator only so far: not yet run on a camera, in particular not with the lens pointing
+straight down.
 
 #### Shutter mode (`getShutter`, `setShutter`)
+
+Simulator only so far: not yet run on a camera.
 
 | op | args | result |
 |---|---|---|
@@ -519,9 +536,8 @@ Nothing waits a fixed time: a busy camera (`EDS_ERR_DEVICE_BUSY`) is asked again
 `jni` answers `UNSUPPORTED`. The simulator writes real JPEGs labelled with the focus
 position and file name. `status` reports `hostCaptureSupported`.
 
-> Not yet measured on the R8: whether it accepts `SaveTo` Host with `EdsSetCapacity`,
-> whether the lens moves with live view off (`liveView: "off"` assumes it does), and the
-> per-photo times.
+> Measured on the R8: a stack of 33 photos takes about 42 s with the default arguments;
+> per photo about 0.69 s for the focus move, 0.52 s to shoot and 0.06 s to transfer.
 
 ##### Faster stacks (optional `captureStack` arguments)
 
@@ -549,8 +565,7 @@ the previous photo's download, so the per-photo sum is no longer the wall time (
 `reachedPosition` is one reading taken when the camera offered the photo,
 `positionAtPress` one taken just before the shutter command, and `settleWaitMs` is 0.
 With `downloadDuringNext`, `shootMs` of a photo includes the download of the one before.
-`liveView: move` cannot be combined with these arguments. Not yet measured on
-the R8.
+`liveView: move` cannot be combined with these arguments.
 
 #### Live view
 
