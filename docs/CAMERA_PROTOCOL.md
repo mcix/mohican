@@ -259,7 +259,8 @@ series, and every frame is downloaded straight into a folder (SaveTo Host, as
 | `download` | `during` | `after` downloads only once the last frame was offered |
 | `idleMs` | `3000` | the bracket is taken as over when no new frame came for this long (500-60000) |
 | `holdMs` | `0` | how long the shutter button stays pressed |
-| `samplePosition` | `false` | poll the focus position about every 40 ms while the bracket runs |
+| `samplePosition` | `false` | read the focus position continuously while the bracket runs, and give every frame a `position` (below) |
+| `sampleMs` | `10` | pause between two readings (0-1000); the reading itself comes on top |
 | `position` | none | start position: bracketing is switched off, the lens is moved there (`approach`, `overshoot` as for `setFocusPosition`), then bracketing is switched on. With it, bracketing is left **off** afterwards |
 | `expect` | none | frames to wait for when the camera's setting cannot be read (as on the R8 so far); without it the bracket ends on `idleMs` alone |
 
@@ -286,8 +287,26 @@ give the focus position; that is not a failure of the op. `offeredMs` is when th
 offered the frame, counted from the accepted shutter press. `exifTime` is
 `DateTimeOriginal` with `SubSecTimeOriginal`, or null. `complete` is false when fewer
 frames came than the setting asked for (the lens reached the far end, or `idleMs` was too
-short). `positionSamples` (`[{ms, position}]`, changes only) is present with
-`samplePosition`. A failure names the frame: `bracket frame 4 of 10: ...`.
+short). With `position`, `startMoves` lists each lens move of the start with its
+`settleMs`, `timedOut` and `readable`. A failure names the frame:
+`bracket frame 4 of 10: ...`.
+
+**Position per frame** (with `samplePosition`). The camera reports no position per frame,
+so it is derived from the readings; every frame gets `position` and `positionSource`:
+
+- `plateau`: the same position read at least twice in a row counts as the lens standing
+  still. With exactly as many such runs as frames (or one more, the start before the
+  first step), frame k gets run k.
+- `interpolated`: otherwise. The EXIF times give the spacing of the frames; the last
+  frame is put at the moment the lens reached its final position, and each frame's
+  position is read off the readings at its time, linear between two readings.
+- `none`: no readable position, or a frame without EXIF time.
+
+The result also has `positionSource`, `plateaus`, `positionReads`, and
+`positionSamples`: `[{ms, untilMs, reads, position}]`, one entry per run of equal
+readings, `ms` counted from the accepted shutter press (negative before it). A download
+keeps the camera connection busy and leaves a gap in the readings, so use
+`download: after` with it.
 
 #### Raw EDSDK access (`getProperty`, `setProperty`, `sendCommand`)
 

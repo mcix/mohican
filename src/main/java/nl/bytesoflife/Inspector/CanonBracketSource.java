@@ -79,6 +79,8 @@ public interface CanonBracketSource {
         public final boolean downloadAfter;
         /** Poll the focus position while the bracket runs. */
         public final boolean samplePosition;
+        /** Pause between two position readings while sampling, in ms; the reading itself comes on top. */
+        public long sampleMs = 10;
         /** Frames to wait for when the camera's setting cannot be read, or null. */
         public final Integer expect;
         /**

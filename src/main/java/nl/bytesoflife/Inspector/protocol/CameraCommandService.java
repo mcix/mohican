@@ -384,14 +384,20 @@ public class CameraCommandService {
                 if (expect != null && (expect < 1 || expect > 999)) {
                     throw new IllegalArgumentException("'expect' must be 1..999, got: " + expect);
                 }
+                final double sampleMs = optionalNonNegative(c, "sampleMs", 10);
+                if (sampleMs > 1000) {
+                    throw new IllegalArgumentException("'sampleMs' must be at most 1000");
+                }
                 final CanonHostCaptureSource.SaveTo saveTo = saveTo(c);
                 final CanonBracketSource target = bracket();
                 createFolder(folder);
-                return CameraResult.ok(id, op, activeDriverId(), target.captureBracket(
+                final CanonBracketSource.BracketRequest bracketRequest =
                         new CanonBracketSource.BracketRequest(folder, prefix, shots, increment, saveTo,
                                 flag(c, "af"), Math.round(idleMs), Math.round(holdMs),
                                 "after".equals(download), flag(c, "samplePosition"), expect, startPosition,
-                                bracketApproach, bracketOvershoot)));
+                                bracketApproach, bracketOvershoot);
+                bracketRequest.sampleMs = Math.round(sampleMs);
+                return CameraResult.ok(id, op, activeDriverId(), target.captureBracket(bracketRequest));
             }
 
             // --- raw EDSDK access, for finding out what a camera body allows ---

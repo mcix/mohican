@@ -598,8 +598,10 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         result.put("settingWritten", !java.util.Arrays.equals(active, previous));
         result.put("shots", shots);
         if (request.position != null) {
-            result.put("startPosition", setFocusPosition(request.position, request.approach, request.overshoot)
-                    .get("position"));
+            final java.util.Map<String, Object> moved = setFocusPosition(request.position, request.approach,
+                    request.overshoot);
+            result.put("startPosition", moved.get("position"));
+            result.put("startMoves", moved.get("moves"));
         }
         result.put("positionBefore", simFocusPosition);
         result.put("pressMs", 0L);
@@ -619,6 +621,10 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
                 frame.put("offeredMs", (transferStarted - started) / 1_000_000);
                 frame.put("transferMs", (System.nanoTime() - transferStarted) / 1_000_000);
                 frame.put("exifTime", ExifTime.read(file));
+                if (request.samplePosition) {
+                    frame.put("position", simFocusPosition);
+                    frame.put("positionSource", "simulated");
+                }
                 frames.add(frame);
             } catch (Exception e) {
                 throw new CameraOpException("CAMERA_ERROR",
@@ -630,6 +636,7 @@ public class SimulatedCanonDriverWrapper implements CanonDriverWrapperInterface,
         result.put("frames", frames);
         result.put("complete", true);
         if (request.samplePosition) {
+            result.put("positionSource", "simulated");
             result.put("positionSamples", new java.util.ArrayList<>());
         }
         result.put("totalMs", (System.nanoTime() - started) / 1_000_000);

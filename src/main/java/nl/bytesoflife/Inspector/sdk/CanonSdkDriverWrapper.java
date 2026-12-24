@@ -8,6 +8,7 @@ import nl.bytesoflife.inspector.CanonDriverListener;
 import nl.bytesoflife.inspector.CanonDriverWrapperInterface;
 import nl.bytesoflife.inspector.CameraOpException;
 import nl.bytesoflife.inspector.CanonAutoFocusSource;
+import nl.bytesoflife.inspector.BracketPositions;
 import nl.bytesoflife.inspector.CanonBracketSource;
 import nl.bytesoflife.inspector.ExifTime;
 import nl.bytesoflife.inspector.CanonHostCaptureSource;
@@ -2477,7 +2478,11 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         BracketSetting active = found;
 
         final List<Map<String, Object>> frames = new ArrayList<>();
-        final List<Map<String, Object>> samples = new ArrayList<>();
+        final List<long[]> readings = java.util.Collections.synchronizedList(new ArrayList<>());
+        final java.util.concurrent.atomic.AtomicBoolean sampling =
+                new java.util.concurrent.atomic.AtomicBoolean(request.samplePosition);
+        Thread sampler = null;
+        long shutterAtNanos = 0;
         final List<EdsDirectoryItemRef> held = new ArrayList<>();
         final List<Long> heldOfferedMs = new ArrayList<>();
         int expected = -1;
@@ -2490,6 +2495,8 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                 final Map<String, Object> moved = setFocusPosition(request.position, request.approach,
                         request.overshoot);
                 result.put("startPosition", moved.get("position"));
+                // Each move with its wait, so a slow start shows which move waited and why.
+                result.put("startMoves", moved.get("moves"));
                 result.put("switchOffMs", (moveStarted - offStarted) / 1_000_000);
                 result.put("startMoveMs", msSince(moveStarted));
             }
@@ -2525,6 +2532,32 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                         ? EdsShutterButton.kEdsCameraCommand_ShutterButton_Completely
                         : EdsShutterButton.kEdsCameraCommand_ShutterButton_Completely_NonAF).value();
                 final int off = EdsShutterButton.kEdsCameraCommand_ShutterButton_OFF.value();
+                if (request.samplePosition) {
+                    // Its own thread: the readings must not wait for frames to be offered.
+                    sampler = new Thread(() -> {
+                        try {
+                            while (sampling.get()) {
+                                final long asked = System.nanoTime();
+                                final int[] code = new int[1];
+                                final long value = submit(() -> {
+                                    final IntByReference out = new IntByReference();
+                                    code[0] = CanonFactory.edsdkLibrary().EdsGetPropertyData(
+                                            cameraRef, PROP_FOCUS_POSITION, 0, 4, out.getPointer());
+                                    return Integer.toUnsignedLong(out.getValue());
+                                });
+                                // Stamped at the middle of the reading.
+                                readings.add(new long[] {asked / 2 + System.nanoTime() / 2, value, code[0]});
+                                if (request.sampleMs > 0) {
+                                    Thread.sleep(request.sampleMs);
+                                }
+                            }
+                        } catch (Exception e) {
+                            logger.warn("Bracket: position sampling stopped: {}", e.toString());
+                        }
+                    }, "bracket-position-sampler");
+                    sampler.setDaemon(true);
+                    sampler.start();
+                }
                 final long pressStarted = System.nanoTime();
                 commandWhenNotBusy("press shutter", () -> {
                     final EdsdkLibrary lib = CanonFactory.edsdkLibrary();
@@ -2539,6 +2572,7 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                     return pressed;
                 });
                 final long shutterAt = System.nanoTime();
+                shutterAtNanos = shutterAt;
                 result.put("pressMs", msSince(pressStarted));
                 if (request.holdMs > 0) {
                     Thread.sleep(request.holdMs);
@@ -2551,20 +2585,8 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
 
                 long lastActivity = System.nanoTime();
                 int offered = 0;
-                Object lastSample = "";
                 while (expectedFrames < 0 || offered < expectedFrames) {
-                    final EdsDirectoryItemRef item = capture.transfers.poll(
-                            request.samplePosition ? 40 : 200, TimeUnit.MILLISECONDS);
-                    if (request.samplePosition) {
-                        final Map<String, Object> sample = new LinkedHashMap<>();
-                        sample.put("ms", msSince(shutterAt));
-                        probeFocusPosition(sample, "position", 0);
-                        final Object seen = positionOrError(sample, "position");
-                        if (!seen.equals(lastSample)) {
-                            lastSample = seen;
-                            samples.add(sample);
-                        }
-                    }
+                    final EdsDirectoryItemRef item = capture.transfers.poll(200, TimeUnit.MILLISECONDS);
                     if (item == null) {
                         final long idle = msSince(lastActivity);
                         if (offered == 0 && idle > TRANSFER_OFFER_TIMEOUT_MS) {
@@ -2590,6 +2612,10 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                     lastActivity = System.nanoTime();
                 }
                 result.put("burstMs", msSince(shutterAt));
+                sampling.set(false);
+                if (sampler != null) {
+                    sampler.join(2000);
+                }
                 while (!held.isEmpty()) {
                     final EdsDirectoryItemRef item = held.remove(0);
                     frames.add(downloadBracketFrame(capture, item, request.file(frames.size()),
@@ -2607,6 +2633,10 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
                 logger.error("Bracket failed at {}", message);
                 throw new CameraOpException(opCodeOf(e), message);
             } finally {
+                sampling.set(false);
+                if (sampler != null) {
+                    sampler.join(2000);
+                }
                 endHostCapture(capture);
             }
         } finally {
@@ -2638,11 +2668,44 @@ public class CanonSdkDriverWrapper implements CanonDriverWrapperInterface, Canon
         result.put("positionAfterMs", msSince(afterStarted));
 
         final long totalMs = msSince(started);
+        if (request.samplePosition) {
+            final List<BracketPositions.Sample> samples = new ArrayList<>();
+            synchronized (readings) {
+                for (long[] reading : readings) {
+                    samples.add(new BracketPositions.Sample((reading[0] - shutterAtNanos) / 1_000_000,
+                            reading[2] == OK ? reading[1] : null, (int) reading[2]));
+                }
+            }
+            final List<String> times = new ArrayList<>();
+            for (Map<String, Object> frame : frames) {
+                times.add((String) frame.get("exifTime"));
+            }
+            final BracketPositions.Derived derived = BracketPositions.derive(samples, times);
+            for (int i = 0; i < frames.size(); i++) {
+                frames.get(i).put("position", derived.positions.get(i));
+                frames.get(i).put("positionSource", derived.source);
+            }
+            final List<Map<String, Object>> runs = new ArrayList<>();
+            for (BracketPositions.Run run : BracketPositions.runs(samples)) {
+                final Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("ms", run.fromMs);
+                entry.put("untilMs", run.untilMs);
+                entry.put("reads", run.reads);
+                entry.put("position", run.position);
+                if (run.position == null) {
+                    entry.put("positionError", codeText(run.code));
+                }
+                runs.add(entry);
+            }
+            result.put("positionSource", derived.source);
+            result.put("plateaus", derived.plateaus);
+            result.put("positionReads", samples.size());
+            result.put("positionSamples", runs);
+            logger.info("Bracket: {} position readings, {} plateaus for {} frames, frame positions {}",
+                    samples.size(), derived.plateaus, frames.size(), derived.source);
+        }
         result.put("frames", frames);
         result.put("complete", expected < 0 ? null : frames.size() == expected);
-        if (request.samplePosition) {
-            result.put("positionSamples", samples);
-        }
         result.put("totalMs", totalMs);
         logger.info("Bracket of {} frames{} done in {} ms (burst {} ms); position {} -> {}", frames.size(),
                 expected < 0 || frames.size() == expected ? "" : " (expected " + expected + ")", totalMs,
